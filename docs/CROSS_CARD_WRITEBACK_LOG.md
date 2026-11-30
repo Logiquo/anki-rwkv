@@ -305,3 +305,38 @@
    - Because `card` only has **1 layer (`c1`)** running at **step 0**, **Card $A$'s private persistent RWKV state NEVER RECEIVES A SINGLE BIT of top-down context from `deck:0`, `note:0`, `preset:0`, `user:0`, or `deck:1` at $t_A$!**
    - By the time Card $A$ reappears 512–4,095 reviews later at $t'_A$, all shared parent states (`deck`, `preset`, `user`) have been flushed — permanently erasing the user/deck/note state at $t_A$!
    - **Direct Architectural Implication (Top-Down Self-Writeback — ZERO extra persisted bytes, ZERO Indexer, ZERO search!)**: Writing a card's own post-`user:0` / post-`deck:1` context **back into its own `card:0` (or `note:0`) private state at $t_A$** (or adding a top-down pass / recurrent self-writeback / co-trained top-down feedback) directly fixes the exact one-way bottom-up information wall in `w64-c1-d2p1u1`!
+
+---
+
+## EXP-007b: Exact Layer Attribution of Top-Down Signal + Unconfounded `B→A` Test + Recurrent `card:1` vs `note:1` Ceiling
+- **Timestamp**: 2026-11-30 08:06–08:28 UTC
+- **Git Commit**: `23920d37` (`git_dirty=False`)
+- **Critical Pre-Launch Catch**: Smoke gradient check caught a triple-zero saddle point in stock `VariantRWKV7Layer` (`W_o=0` & `channel_mixer.W_v=0` stacked under `fc2=0` gave `td_block_gn=0.00000`) plus 33× variance squashing in shared `LayerNorm([h_qry, td_qry])`. Fixed via `W_o`/`W_v ~ N(0, 0.1)` + separate `norm_q`/`norm_td` (keeping `fc2=0` exact `0.00e+00` init parity and verified nonzero Triton WKV `W_r` gradients + `12.5 GB` peak VRAM on `uid=1479`).
+- **Artifacts**: `artifacts/cross-card-wb/exp007b-topdown-vs-xcard/` (`summary.json`, `exp007b_arms.pth`, `eval_eval_464_*.jsonl`)
+- **Protocol**: 2,000 unbroken `screen_train` users (`138.0k rev/s`, 1,000 strictly matched 2-user steps, `lr=1.5e-3`, `head_lr_mult=0.15`) → 464 unseen 100% unbroken `eval_464` users (`27,867,663` labels, `base rw_BCE=0.275320`, `AUC=0.84700`).
+
+### 1. Full 8-Arm Results on 100% Unbroken `eval_464` (`27,867,663` labels)
+| Arm | `rw_BCE` vs Base | 95% Paired CI | `ua_BCE` | `rw_CE` | `AUC` Δ | Wins | `gap_1_15` | `gap_16_63` | `gap_64_511` | `gap_512_4095` | `gap_4096p` |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `b1_qry_only` (unfrozen head control) | `-0.0110%` | `[-0.0153, -0.0068]` | `-0.0174%` | `-0.0085%` | `+0.00002` | 69.8% | `-0.042%` | `-0.015%` | `-0.005%` | `-0.003%` | `-0.005%` |
+| `b2_prev_xraw_only` (`x_raw[m_A]`) | `-0.0107%` | `[-0.0153, -0.0063]` | `-0.0172%` | `-0.0086%` | `+0.00002` | 68.8% | `-0.041%` | `-0.015%` | `-0.005%` | `-0.003%` | `-0.005%` |
+| `b3_prev_xcard0_only` (`x_card0[m_A]`) | `-0.0114%` | `[-0.0162, -0.0067]` | `-0.0184%` | `-0.0089%` | `+0.00002` | 69.4% | `-0.042%` | `-0.016%` | `-0.006%` | `-0.003%` | `-0.005%` |
+| `b4_prev_xnote0_only` (`x_note0[m_A]`) | `-0.0115%` | `[-0.0163, -0.0068]` | `-0.0188%` | `-0.0091%` | `+0.00003` | 69.6% | `-0.042%` | `-0.016%` | `-0.005%` | `-0.004%` | `-0.005%` |
+| `b5_prev_hsup_all` (`h_sup(user:0)[m_A]`) | `-0.0157%` | `[-0.0208, -0.0110]` | `-0.0226%` | `-0.0138%` | `+0.00007` | 69.8% | `-0.042%` | `-0.015%` | `-0.010%` | `-0.011%` | `-0.012%` |
+| `b6_hsup_plus_c64_4h` (`b5` + 4h `B→A`) | `-0.0168%` | `[-0.0220, -0.0119]` | `-0.0240%` | `-0.0149%` | `+0.00008` | 72.2% | `-0.043%` | `-0.015%` | `-0.011%` | `-0.012%` | `-0.013%` |
+| **`b7_topdown_card_rwkv` (Recurrent `card:1`)** | **`-0.0168%`** | `[-0.0217, -0.0120]` | **`-0.0247%`** | **`-0.0154%`** | **`+0.00008`** | **72.6%** | **`-0.046%`** | **`-0.019%`** | `-0.010%` | `-0.011%` | `-0.012%` |
+| `b8_topdown_note_rwkv` (Recurrent `note:1`) | `-0.0126%` | `[-0.0172, -0.0079]` | `-0.0196%` | `-0.0103%` | `+0.00004` | 70.3% | `-0.046%` | `-0.017%` | `-0.006%` | `-0.004%` | `-0.006%` |
+
+### 2. Decisive Causal Staircase & Final Verdicts
+1. **Exact Source of the Top-Down Signal (`preset:0 + user:0` ONLY!)**:
+   - `b2 (x_raw) vs b1`: `+0.0002% CI [-0.0001, +0.0006]` (**ZERO**).
+   - `b3 (x_card0) vs b2`: `-0.0006% CI [-0.0017, +0.0007]` (**ZERO**).
+   - `b4 (x_note0) vs b3`: `-0.0001% CI [-0.0008, +0.0006]` (**ZERO**).
+   - **`b5 (h_sup after preset:0+user:0) vs b4`**: **`-0.0042% CI [-0.0058, -0.0027]`**, `AUC +0.00004` (`gap_1_15: -0.000%`, `gap_16_63: +0.000%`, `gap_64_511: -0.004%`, **`gap_512_4095: -0.007%`**, **`gap_4096p: -0.007%`**)!
+   - **100% of the long-gap flushing gain comes specifically from saving `preset:0 + user:0` context at $t_A$ into Card $A$'s private state!**
+2. **Definitive Verdict on Cross-Card `B → A` Attention (`b6 vs b5`)**:
+   - `b6_hsup_plus_c64_4h vs b5_prev_hsup_all`: **`-0.0011% CI [-0.0017, -0.0004]`**, `ua_BCE -0.0015%`, `AUC +0.00001`!
+   - Even with unconstrained 4-head 128-d nonlinear attention over 64 neighboring cards $B$ with clean supervised `h_sup_ans + x_raw_ans`, the true unconfounded cross-card `B → A` marginal ceiling on frozen `sm130io` is **only `-0.0011%` (0.11 bp)**!
+3. **Definitive Verdict on `card` vs `note` Top-Down Memory (`b7 vs b8`)**:
+   - **`b7_topdown_card_rwkv` vs `b1`**: **`-0.0059% CI [-0.0076, -0.0042]`**, `ua_BCE -0.0073%`, `rw_CE -0.0069%`, `AUC +0.00006`, `wins 300/464` — matching `b6`'s `rw_BCE` (`-0.0168%`) while beating `b6` on `ua_BCE` (`-0.0247%` vs `-0.0240%`), `rw_CE` (`-0.0154%` vs `-0.0149%`), and win rate (`72.6%` vs `72.2%`) with **ZERO cross-card attention**!
+   - **`b8_topdown_note_rwkv` vs `b7_topdown_card_rwkv`**: **`+0.0043% CI [+0.0029, +0.0058]`** (`b8` loses decisively to `b7` at `gap >= 64`: `+0.004%`, `+0.006%`, `+0.007%`) because multi-card notes overwrite/flush the note state across sibling cards reviewed on different days, whereas `card_id` is strictly private to Card $A$!
