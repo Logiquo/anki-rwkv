@@ -495,3 +495,21 @@
     - `s2025`: `-0.0550%` rw_BCE / `-0.0508%` ua_BCE / `-0.0527%` rw_CE (`75.9%` wins)
     - `s2026`: `-0.0542%` rw_BCE / `-0.0501%` ua_BCE / `-0.0521%` rw_CE (`76.9%` wins)
     - **2-Seed Mean: `-0.0546% ± 0.0004%` rw_BCE, `-0.0505% ± 0.0004%` ua_BCE, `-0.0524% ± 0.0003%` rw_CE, `76.4%` wins — ZERO bifurcation variance (inter-seed spread = `0.0008%`, 68× smaller than the signal)!**
+
+---
+
+## EXP-010: Large-Scale 5,000-User `gate_train` Co-Training (~310M Reviews) & Unseen `eval_732` Confirmation
+- **Timestamp**: Started 2026-11-30 15:21 UTC (ongoing)
+- **Protocol**: `scripts/exp009_self_replace_lab.py` (`commit bea31be6`), `train_pool = gate_train` (ALL 5,000 training users, `max_train_reviews=163,840`, zero cold-start, `accum_users=2`, `seed=2025`):
+  - Phase A: `500u` (250 steps, trunk frozen, `lr_new=1.5e-3`, `lr_head=2.5e-4`).
+  - Phase B: **`5,000u`** (2,500 steps = 2.5× data & updates, `lr_trunk=1.4e-4 → 0` = 5× total effective trunk adaptation budget!).
+  - **Evaluation**: 100% WHOLE-HISTORY UNBROKEN on BOTH **`eval_732`** (ALL 732 unseen `gate` eval users, including 268 completely fresh unseen users never touched in `EXP-006..009`) AND **`eval_464`**.
+- **Artifacts**: `artifacts/cross-card-wb/exp010-scale5k/`
+
+### Completed `EXP-010` Arms
+- **Frozen `sm130io` Baseline on `eval_732`** (732 unbroken users): `rw_BCE = 0.280566` (`129.1k rev/s`).
+- **`arm0_ctl` (5,000u Strictly Matched Unfrozen Control, `w64-c1-d2p1u1`, `+0 B`)**:
+  - Train: `145.9k rev/s`, 2,750 steps.
+  - **On `eval_732` (732 unseen users)**: `rw_BCE = 0.280495`, **vs Frozen Base: `-0.0254% CI [-0.0352, -0.0164]`**, `ua_BCE = -0.0468%`, `rw_CE = -0.0191%`, `AUC = +0.00014`, `wins = 541/732 (73.9%)`.
+    - Gaps vs Frozen Base: `gap_1_15: -0.105%`, `gap_16_63: -0.027%`, `gap_64_511: -0.019%`, `gap_512_4095: -0.014%`, **`gap_4096p: +0.009%`** (stock bottom-up trunk STILL regresses at `gap >= 4096` even after 5,000u unfrozen training!).
+  - **On `eval_464` (464 unseen users)**: `rw_BCE = 0.275245`, **vs Frozen Base: `-0.0273% CI [-0.0424, -0.0157]`**, `ua_BCE = -0.0479%`, `rw_CE = -0.0196%`, `AUC = +0.00014`, `wins = 356/464 (76.7%)`, **`gap_4096p: +0.009%`**.
