@@ -188,3 +188,27 @@
 - **Action Plan**:
   1. Consult external reviewer CLI (`claude` / `dsh` / `codex`) for independent perspective on architecture & carried-state write-back design.
   2. Eliminate the cold-start confound completely: implement Triton `wkv_forward_with_state` for true **carried-state full-history evaluation** (`EXP-006-BASE`) + train strictly on **unbroken zero-cold-start histories** (and/or carried-state TBPTT), fix Stage 1 (`v_null=0`, `W_out(bias=False)`, `s_null + log(valid_count)` Softmax bias compensation), and test wider windows (`W=64` vs `W=256`) + anti-sink / per-target-cap or regularizer on clean unbroken histories!
+
+---
+
+## EXP-006-PLAN — External Reviews (Claude Code + DeepSeek), Triton `wkv_forward_with_state`, & 860k Whole-History Breakthrough (2026-11-30)
+
+- **External Reviews Collected** (saved under `artifacts/cross-card-wb/review_claude_exp005.md` and `review_dsh_exp005.md`):
+  - **Unanimous 3-way consensus** (Antigravity + Claude Code + DeepSeek `dsh`):
+    1. **Cold-start confound MUST be eliminated first**: re-score baseline and train strictly on unbroken whole histories (no zero-state resets).
+    2. **Accidental Eraser Bug in `WriteGenerator`**: `w_raw=0.917, a_raw=0.318` at `g=0.81` caused every virtual write to decay card $A$'s state by ~6.7% (leaving `< 5%` after 30–64 writes on sink cards) while adding tiny `v_scale`. Stage 2 must ablate **Write-Only (`w_eff=1, a_eff=0`)** vs Erase-Only (`v=0`) and add a **per-target incoming cap ($\le 4$)** + gate regularization.
+    3. **Stage 1 Calibration & Bias Fixes**: enforce `v_null = 0` and `W_out(bias=False)` so `alpha_null = 1 => delta_h = 0` (eliminating global offset cheating), and compensate `(W+1)`-way Softmax via `s_null_eff = s_null + log(valid_count)`.
+    4. **User's `note`-level Insight**: `note_id` rarely gets flushed by unrelated reviews; the true flushing bottleneck is `deck_id -> note_id`. Test cross-note (`note_B != note_A`) and `note:0` write-back directly.
+- **Triton `wkv_forward_with_state` Implemented & Verified** (`commit f5a836b9`):
+  - Added sequential and time-parallel scan `wkv_forward_with_state` in `rwkv/model/triton_wkv.py` and `rwkv/model/nvrtc.py`.
+  - Parity vs CPU `wkv_with_state`: `T=128` (`out_diff=9.54e-7`, `final_diff=1.19e-7`, `grad_diff=1.14e-5`), `T=2048` (`out_diff=1.43e-6`, `final_diff=1.19e-7`, `grad_diff=1.53e-5`), chunk continuity `2×1024 vs 1×2048` (`out_diff=4.77e-7`, `final_diff=1.19e-7`).
+- **Whole-History Single-Sequence Benchmark on Max `eval_464` User (`user_id=1479`, `860,510` raw reviews)**:
+  - Fits in ONE single unbroken pass on RX 7900 XTX: `1.64 s` GPU (`524,697 raw rev/s`), peak VRAM `9,764 MB / 24 GB`!
+  - **Massive Cold-Start Cost Quantified**: Unbroken whole-history BCE = **`0.117184`** vs 32k-chunked `EXP-003` BCE = **`0.124228`** (**`-5.670%` better** without resets!).
+- **Next Step (`EXP-006`)**: Run true whole-history unbroken baseline (`EXP-006-BASE`) + decisive 6-arm Stage 1 ceiling experiment (`scripts/exp006_clean_ceiling.py`) sharing ONE unbroken whole-history `h_canon` per user across 2,000 `screen_train` users and evaluating on all 464 unbroken `eval_464` users (binned by intervening review count `t'_A - t_A`):
+  1. `consolidation_w64` ($[t_A+1, \min(t_A+64, t'_A-1)]$, `v_null=0`, `bias=False`)
+  2. `consolidation_w256` ($[t_A+1, \min(t_A+256, t'_A-1)]$, wider consolidation window)
+  3. `consolidation_xnote_w64` (strictly `note_B != note_A`, tests cross-note signal)
+  4. `meanpool_w64` (uniform average over consolidation window — tests selection vs session stats)
+  5. `retrieval_w64` ($[\max(t_A+1, t'_A-64), t'_A-1]$ — recency / parent-capacity control)
+  6. `shuffled_b_w64` (wrong-timestamp $B$ from same user — noise/overfit control)
