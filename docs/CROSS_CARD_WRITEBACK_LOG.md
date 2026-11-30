@@ -379,3 +379,47 @@
   - **vs Frozen Base**: `rw_BCE = -0.0130% CI [-0.0216, -0.0035]`, `ua_BCE = -0.0268%`, `rw_CE = -0.0108%`, `AUC = +0.00005`, `wins = 306/464 (65.9%)`.
   - **vs `arm0_ctl` (seed 2025)**: `rw_BCE = +0.0018% CI [-0.0018, +0.0059]`, `ua_BCE = +0.0021%`, `rw_CE = +0.0004%`, `AUC = -0.00003`.
   - **Gate Verdict**: Unfrozen seed spread is ONLY `0.0018%` (`0.0004%` on `rw_CE`). **`arm2_snapshot_16b(s8)` (`-0.0075%` rw_BCE, `-0.0087%` rw_CE) clears 4.2× the rw_BCE seed spread and 21.8× the rw_CE seed spread!** (`arm3_native_c2_card1` clears 2.4×.)
+
+- **`arm1_self_replace_0b` (seed 2025, `+0 B/card` ZERO Extra State! RWKV-7 Delta-Rule Self-Replace into `card:0`, Picard K=3)**:
+  - Code commit (eval fix + `--eval-only-ckpt` + `k4` check): `a75a76b2` (training checkpoint trained on `679a2629`, saved intact at `artifacts/cross-card-wb/exp008-unfrozen/arm1_self_replace_0b_s2025.pth`).
+  - Train: `128.0k rev/s`, 1,250 steps (Picard K=3: 2 `no_grad` + 1 `grad` pass), `a_eff_mean` smoothly climbed `0.00565 → 0.01665` (still climbing at end of Phase B!).
+  - **Picard Fixed-Point Convergence on 100% Unbroken `eval_464` (`27,867,663` labels)**:
+    - **`k1` (0 writes, ablating self-replace)**: `rw_BCE = 0.275295` (`-0.0089%` vs frozen base, **`+0.0059% CI [+0.0019, +0.0099]` WORSE than `arm0_ctl`**, `wins = 175/464 = 37.7%`) — proves the co-trained trunk actively relies on the top-down state written into `card:0`!
+    - **`k2` (1 write)**: `rw_BCE = 0.275147` (`-0.0628%` vs frozen base, **`-0.0480% CI [-0.0601, -0.0367]` vs `arm0_ctl`**, `ua_BCE -0.0405%`, `rw_CE -0.0436%`, `AUC +0.00017`, `wins = 343/464 = 73.9%`).
+    - **`main_k3` (2 writes, trained depth)**: **`rw_BCE = 0.275144`** (`118.8k rev/s`), **vs Frozen Base: `-0.0637% CI [-0.0795, -0.0468]`**, `ua_BCE = -0.0698%`, `rw_CE = -0.0551%`, `AUC = +0.00024`, `wins = 372/464 (80.2%)`. **vs Unfrozen `arm0_ctl`: `-0.0489% CI [-0.0610, -0.0377]`**, `ua_BCE = -0.0410%`, `rw_CE = -0.0440%`, `AUC = +0.00017`, `wins = 341/464 (73.5%)`.
+    - **`k4` (3 writes, convergence check)**: **`rw_BCE = 0.275144`** — **IDENTICAL TO 6 DECIMAL PLACES to `main_k3` at every 100-user checkpoint (`0.310823, 0.285554, 0.286148, 0.275910, 0.275144`)!** **vs Unfrozen `arm0_ctl`: `-0.0489% CI [-0.0611, -0.0377]`**, `ua_BCE = -0.0408%`, `rw_CE = -0.0441%`, `AUC = +0.00017`, `wins = 342/464 (73.7%)`.
+      - Monotonic long-gap flushing curve vs `arm0_ctl`: `gap_1_15: -0.014%`, `gap_16_63: -0.019%`, `gap_64_511: -0.044%`, **`gap_512_4095: -0.064%`**, **`gap_4096p: -0.079%`**!
+  - **Magnitude vs Seed Noise & All Prior Arms**:
+    - Clears **`27.2×`** the unfrozen `rw_BCE` seed spread (`0.0018%`) and **`110.0×`** the unfrozen `rw_CE` seed spread (`0.0004%`)!
+    - **6.5× larger** than `arm2_snapshot_16b(s8)` (`-0.0075%`) and **11.4× larger** than full `+1,024 B/card` native `arm3_native_c2_card1` (`-0.0043%`), while adding **`+0 B/card`** extra persisted state!
+
+### Complete EXP-008 5-Arm Table (`eval_464`, 100% Unbroken Whole-History, `27,867,663` labels)
+
+| Arm | Extra State / Card | `rw_BCE` | vs Frozen Base | vs Unfrozen `arm0_ctl` (s2025) | `ua_BCE` vs CTL | `rw_CE` vs CTL | `AUC` vs CTL | Wins vs CTL | `gap_4096p` vs CTL |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `arm0_ctl` (s2025) | `+0 B` | `0.275279` | `-0.0148%` | `0.0000%` | `0.0000%` | `0.0000%` | `+0.00000` | — | `0.000%` |
+| `arm0_ctl` (s2026) | `+0 B` | `0.275284` | `-0.0130%` | `+0.0018% [-0.0018,+0.0059]` | `+0.0021%` | `+0.0004%` | `-0.00003` | — | — |
+| `arm3_native_c2_card1` (s2025) | `+1,024 B` | `0.275267` | `-0.0191%` | `-0.0043% [-0.0062,-0.0023]` | `-0.0059%` | `-0.0036%` | `+0.00003` | `64.4%` | `-0.008%` |
+| `arm2_snapshot_16b` s8 (s2025) | `+16 B` | `0.275258` | `-0.0223%` | `-0.0075% [-0.0096,-0.0056]` | `-0.0067%` | `-0.0087%` | `+0.00005` | `64.9%` | `-0.012%` |
+| **`arm1_self_replace_0b` k3/k4 (s2025)** | **`+0 B`** | **`0.275144`** | **`-0.0637%`** | **`-0.0489% [-0.0611,-0.0377]`** | **`-0.0410%`** | **`-0.0441%`** | **`+0.00017`** | **`73.7%`** | **`-0.079%`** |
+
+### EXP-008-AUDIT: Strict Causality & True Online Sequential Single-Step RNN Parity (`arm1_self_replace_0b_s2025.pth`)
+- **Script**: `scripts/verify_arm1_online_parity.py`
+- **Artifact**: `artifacts/cross-card-wb/exp008-unfrozen/verify_arm1_online_parity.json`
+- **Part 1 — Strict Perturbation Causality Audit (3 `eval_464` users, `K=1,2,3,4`)**:
+  - Half-sequence future perturbation (`batch.start[cut:] += 5.0`): `max |logits_orig[:cut] - logits_pert[:cut]| = 0.000e+00` across ALL users and ALL `K=1..4`!
+  - Same-review `answer → query` leak test (`batch.start[r_q + 1] += 10.0` at 5 query points/user): `max |logits[:r_q + 1] diff| = 0.000e+00` across ALL users!
+- **Part 2 — Zero-Gate Sequential Engine Sanity (`g=0` Online vs Parallel `k1`)**:
+  - After reconstructing exact entity partitions directly from `batch.sub_gather` (avoiding `sample.ids['note_id']` int32 overflow on missing sentinel `3.14e17`; confirmed `card_id` has zero overflow across users): BF16 `mean_diff = 2.981e-03`, `max_diff = 5.393e-02`.
+- **Part 3 — True 1-Row-at-a-Time Online Sequential RNN (Exact Anki Production Deployment, `K=∞`) vs Picard `K=1..4` (16 stratified `eval_464` users, `max_rev=4,000`, `46,973` queries)**:
+  - `ctl` (unfrozen `arm0_ctl`): `rw_BCE = 0.278353`, `rw_CE = 0.581467`
+  - `k1` (0 writes): `rw_BCE = 0.278394` (`+0.0146%` vs ctl), `|logit - online|` mean `0.02373`, max `0.8636`
+  - `k2` (1 write): `rw_BCE = 0.278210` (`-0.0515%` vs ctl, `rw_CE -0.0400%`), `|logit - online|` mean `0.00634`
+  - `k3` (2 writes): `rw_BCE = 0.278207` (`-0.0526%` vs ctl, `rw_CE -0.0444%`), `|logit - online|` mean `0.00614`, max `0.0791`
+  - `k4` (3 writes): `rw_BCE = 0.278199` (`-0.0554%` vs ctl, `rw_CE -0.0453%`), `|logit - online|` mean `0.00612`, max `0.0971`
+  - **`online` (TRUE sequential 1-row-at-a-time Anki deployment)**: **`rw_BCE = 0.278196` (`-0.0563%` vs ctl, `rw_CE -0.0476%`)** — **ZERO exposure bias; true sequential online execution is even slightly BETTER than Picard K=3 (`-0.0563%` vs `-0.0526%`)!**
+- **Why `arm1_self_replace_0b` Crushed Both `arm2_snapshot_16b` and `+1,024 B/card` `card:1`**:
+  1. Injects top-down `preset:0 + user:0` context at **Layer 0 (`card:0`)** instead of Layer 5 (`deck:1`), so **all 6 layers** (`card:0 → deck:0 → note:0 → preset:0 → user:0 → deck:1`) interact nonlinearly with Card $A$'s previous top-down state!
+  2. Reuses `card:0`'s pretrained `4 × 16 × 16 = 256`-float (`1,024 B`) associative WKV matrix + pretrained `W_r, W_o, GroupNorm, bonus, gate` + ChannelMixer for **`+0 B/card`** extra state!
+  3. RWKV-7 Delta-Rule (`w_eff = 1, kd_eff = k̂, k_eff = a_eff · k̂`) overwrites selectively along `k̂` without decaying orthogonal bottom-up card memory across `4,096+` intervening reviews.
+  4. **Key Diagnostic Clue for EXP-009**: Even with tiny initial writer biases barely moved (`sigmoid(W_g.bias)=0.0505`, `sigmoid(W_a.bias)=0.1210`, `sigmoid(W_v_scale.bias)=0.0500`, `a_eff_mean=0.01665` still climbing at step 1,250!) and only 1,000 Phase-B steps at `lr_trunk=7e-5`, it already achieved `-0.0489%` vs unfrozen control!
