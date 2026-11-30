@@ -1,70 +1,80 @@
-"""Experimental F08: one NVRTC kernel for time-shift gathering and eight lerps."""
+"""Experimental F08: Triton kernels for time-shift gathering and eight lerps."""
 
-import numpy as np
+from __future__ import annotations
+
 import torch
+import triton
+import triton.language as tl
 
-_KERNELS = {}
+BLOCK_SIZE = 256
 
 
-def kernel(dtype, backward=False):
-    from rwkv.model import nvrtc
-    nvrtc.register()
-    key = (dtype, backward)
-    if key not in _KERNELS:
-        scalar = "float" if dtype == torch.float32 else "__nv_bfloat16"
-        prefix = "" if dtype == torch.float32 else "#include <cuda_bf16.h>\n"
-        read = "x" if dtype == torch.float32 else "__bfloat162float(x)"
-        write = "x" if dtype == torch.float32 else "__float2bfloat16(x)"
-        code = prefix + f"""
-typedef {scalar} F;
-__device__ float read(F x) {{ return {read}; }}
-__device__ F write(float x) {{ return {write}; }}
-extern "C" __global__ void shift_lerp(const F* x, const long long* select,
-    const F* w, F* out, int B, int T, int C) {{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    int n = B*T*C;
-    if (i >= 8*n) return;
-    int j = i % n, c = j % C, bt = j/C, b = bt/T;
-    float a = read(x[j]), z = read(x[(b*T+select[bt])*C+c]);
-    float weight = read(w[(i/n)*C+c]);
-    float d = z-a;
-    out[i] = write(fabsf(weight) < 0.5f ? a+weight*d : z-d*(1-weight));
-}}
-"""
-        if backward:
-            code += """
-extern "C" __global__ void lerp_partials(const F* x, const long long* select,
-    const F* w, const F* grad, F* out, int B, int T, int C) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    int n = B*T*C;
-    if (i >= 8*n) return;
-    int j = i % n, c = j % C, bt = j/C, b = bt/T;
-    float a = read(x[j]), z = read(x[(b*T+select[bt])*C+c]);
-    float weight = read(w[(i/n)*C+c]), g = read(grad[i]);
-    // Round at each original tensor-operation boundary before multiplication.
-    float complement = read(write(__fsub_rn(1.0f, weight)));
-    float delta = read(write(__fsub_rn(z, a)));
-    out[i] = write(__fmul_rn(g, complement));
-    out[8*n+i] = write(__fmul_rn(g, weight));
-    out[16*n+i] = write(__fmul_rn(g, delta));
-}
-"""
-        # Reuse the runtime's tested BF16 header and CUDA toolkit discovery.
-        nvrtc.module(torch.device("cuda", torch.cuda.current_device()), dtype)
-        options = ["--std=c++17"]
-        if dtype == torch.bfloat16:
-            import os
-            import sysconfig
-            from pathlib import Path
-            runtime = Path(sysconfig.get_paths()["purelib"]) / "nvidia/cuda_runtime/include"
-            candidates = [runtime.parent.parent / "cuda_cccl/include"]
-            candidates += [Path(os.environ[v]) / "include" for v in ("CUDA_PATH", "CUDA_HOME") if os.environ.get(v)]
-            installed = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "NVIDIA GPU Computing Toolkit/CUDA"
-            candidates += [p / "include" for p in sorted(installed.glob("v*"), reverse=True)]
-            cccl = next(p for p in candidates if (p / "nv/target").exists())
-            options += [f"--include-path={runtime}", f"--include-path={cccl}"]
-        _KERNELS[key] = nvrtc._cupy.RawKernel(code, "lerp_partials" if backward else "shift_lerp", options=tuple(options))
-    return _KERNELS[key]
+@triton.jit
+def _shift_lerp_kernel(x_ptr, select_ptr, w_ptr, out_ptr, B, T, C, BLOCK_SIZE: tl.constexpr):
+    n = B * T * C
+    total = 8 * n
+    offs = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < total
+
+    k = offs // n
+    j = offs % n
+    c = j % C
+    bt = j // C
+    b = bt // T
+
+    sel = tl.load(select_ptr + bt, mask=mask, other=0)
+    a = tl.load(x_ptr + j, mask=mask, other=0.0).to(tl.float32)
+    z = tl.load(x_ptr + (b * T + sel) * C + c, mask=mask, other=0.0).to(tl.float32)
+    weight = tl.load(w_ptr + k * C + c, mask=mask, other=0.0).to(tl.float32)
+
+    d = z - a
+    res = tl.where(tl.abs(weight) < 0.5, a + weight * d, z - d * (1.0 - weight))
+    tl.store(out_ptr + offs, res.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _lerp_partials_kernel(x_ptr, select_ptr, w_ptr, grad_ptr, out_ptr, B, T, C, BLOCK_SIZE: tl.constexpr):
+    n = B * T * C
+    total = 8 * n
+    offs = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < total
+
+    out_dtype = out_ptr.dtype.element_ty
+    k = offs // n
+    j = offs % n
+    c = j % C
+    bt = j // C
+    b = bt // T
+
+    sel = tl.load(select_ptr + bt, mask=mask, other=0)
+    a = tl.load(x_ptr + j, mask=mask, other=0.0).to(tl.float32)
+    z = tl.load(x_ptr + (b * T + sel) * C + c, mask=mask, other=0.0).to(tl.float32)
+    weight = tl.load(w_ptr + k * C + c, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(grad_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+
+    # Round at each original tensor-operation boundary before multiplication.
+    complement = (1.0 - weight).to(out_dtype).to(tl.float32)
+    delta = (z - a).to(out_dtype).to(tl.float32)
+
+    tl.store(out_ptr + offs, (g * complement).to(out_dtype), mask=mask)
+    tl.store(out_ptr + total + offs, (g * weight).to(out_dtype), mask=mask)
+    tl.store(out_ptr + 2 * total + offs, (g * delta).to(out_dtype), mask=mask)
+
+
+def kernel(dtype, backward: bool = False):
+    if dtype not in (torch.float32, torch.bfloat16, torch.float16):
+        raise ValueError(f"Unsupported fused shift dtype: {dtype}")
+    return _lerp_partials_kernel if backward else _shift_lerp_kernel
+
+
+def _launch_shift_lerp(x: torch.Tensor, select: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    x, select, weight = x.contiguous(), select.contiguous(), weight.contiguous()
+    B, T, C = x.shape
+    out = torch.empty((8, B, T, C), device=x.device, dtype=x.dtype)
+    total = out.numel()
+    if total > 0:
+        _shift_lerp_kernel[(triton.cdiv(total, BLOCK_SIZE),)](x, select, weight, out, B, T, C, BLOCK_SIZE=BLOCK_SIZE)
+    return out
 
 
 class FusedShiftLerp(torch.autograd.Function):
@@ -72,15 +82,8 @@ class FusedShiftLerp(torch.autograd.Function):
     def forward(ctx, x, select, weight):
         if not x.is_cuda or x.dtype not in (torch.float32, torch.bfloat16):
             raise ValueError("Fused shift requires CUDA float32 or BF16")
-        from rwkv.model import nvrtc
         x, select, weight = x.contiguous(), select.contiguous(), weight.contiguous()
-        B, T, C = x.shape
-        out = torch.empty((8, B, T, C), device=x.device, dtype=x.dtype)
-        function = kernel(x.dtype)
-        cupy = nvrtc._cupy
-        with cupy.cuda.Device(x.device.index), cupy.cuda.ExternalStream(torch.cuda.current_stream(x.device).cuda_stream):
-            args = tuple(np.uint64(v.data_ptr()) for v in (x, select, weight, out)) + tuple(np.int32(v) for v in (B, T, C))
-            function(((out.numel() + 255) // 256,), (256,), args)
+        out = _launch_shift_lerp(x, select, weight)
         ctx.save_for_backward(x, select, weight)
         return out
 
@@ -98,14 +101,11 @@ class FusedShiftLerp(torch.autograd.Function):
 
 class ExactShiftLerp(torch.autograd.Function):
     """F34e fused forward, with the original autograd reduction graph backward."""
+
     @staticmethod
     def forward(ctx, x, select, weight):
-        from rwkv.model import nvrtc
         x, select, weight = x.contiguous(), select.contiguous(), weight.contiguous()
-        B, T, C = x.shape
-        out = torch.empty((8, B, T, C), device=x.device, dtype=x.dtype)
-        args = tuple(np.uint64(v.data_ptr()) for v in (x, select, weight, out)) + tuple(np.int32(v) for v in (B, T, C))
-        nvrtc.raw_launch(kernel(x.dtype), x.device, ((out.numel()+255)//256,), (256,), args)
+        out = _launch_shift_lerp(x, select, weight)
         ctx.save_for_backward(x, select, weight)
         return out
 
@@ -123,6 +123,7 @@ class ExactShiftLerp(torch.autograd.Function):
 
 class ExplicitShiftLerp(ExactShiftLerp):
     """F34f: original derivative operations/reductions without graph rebuilding."""
+
     @staticmethod
     def backward(ctx, grad):
         x, select, weight = ctx.saved_tensors
@@ -140,15 +141,18 @@ class ExplicitShiftLerp(ExactShiftLerp):
 
 class PartialShiftLerp(ExactShiftLerp):
     """F34g: fuse rounded derivative elements, retain original reduction kernels."""
+
     @staticmethod
     def backward(ctx, grad):
-        from rwkv.model import nvrtc
         x, select, weight = ctx.saved_tensors
         grad = grad.contiguous()
         B, T, C = x.shape
         partials = torch.empty((3, 8, B, T, C), device=x.device, dtype=x.dtype)
-        args = tuple(np.uint64(v.data_ptr()) for v in (x, select, weight, grad, partials)) + tuple(np.int32(v) for v in (B, T, C))
-        nvrtc.raw_launch(kernel(x.dtype, True), x.device, ((grad.numel()+255)//256,), (256,), args)
+        total = grad.numel()
+        if total > 0:
+            _lerp_partials_kernel[(triton.cdiv(total, BLOCK_SIZE),)](
+                x, select, weight, grad, partials, B, T, C, BLOCK_SIZE=BLOCK_SIZE
+            )
         dx = partials[0].sum(0)
         ds = partials[1].sum(0)
         dw = partials[2]

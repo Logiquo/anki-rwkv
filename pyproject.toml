@@ -21,8 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 nvrtc = [
-    "cupy-cuda12x==14.2.0; sys_platform == 'win32' or sys_platform == 'linux'",
-    "nvidia-cuda-runtime-cu12==12.8.90; sys_platform == 'win32' or sys_platform == 'linux'",
+    "triton>=3.0; sys_platform == 'linux'",
 ]
 
 [build-system]
@@ -36,7 +35,6 @@ py-modules = ["config", "utils"]
 include = ["rwkv*", "features*", "expertium*"]
 
 [tool.setuptools.package-data]
-"rwkv.model" = ["csrc/*.cpp", "csrc/cuda/*.cu", "csrc/cuda/*.h"]
 "expertium" = ["upstream.json"]
 
 [tool.uv.sources]

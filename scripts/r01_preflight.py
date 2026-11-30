@@ -69,13 +69,18 @@ from scripts.experiment_provenance import process_provenance
 provenance = process_provenance()
 started = time.monotonic()
 assert float(torch.ones(1, device='cuda').sum().item()) == 1.0
-import cupy as cp
-x = cp.zeros(1, dtype=cp.float32)
-kernel = cp.RawKernel('extern "C" __global__ void probe(float* x) { x[0] = 1.0f; }', 'probe')
-kernel((1,), (1,), (x,))
-cp.cuda.get_current_stream().synchronize()
+import triton
+import triton.language as tl
+
+@triton.jit
+def _probe_kernel(x_ptr):
+    tl.store(x_ptr, 1.0)
+
+x = torch.zeros(1, dtype=torch.float32, device='cuda')
+_probe_kernel[(1,)](x)
+torch.cuda.synchronize()
 assert float(x.item()) == 1.0
-print(json.dumps({'status':'passed', 'scope':'CUDA/NVRTC setup only; no training',
+print(json.dumps({'status':'passed', 'scope':'CUDA/Triton setup only; no training',
                  'torch':torch.__version__, 'cuda':torch.version.cuda,
                  'threads':torch.get_num_threads(), 'elapsed_seconds':time.monotonic()-started,
                  'cpu_seconds':{'user':os.times().user, 'system':os.times().system},

@@ -1,10 +1,5 @@
-"""Forward-only RWKV-7 WKV recurrence for arbitrary sequence length on CUDA (CuPy/NVRTC), with optional per-row
-state quantization (the fork's int8/int4 card/note state). Inference only (no backward).
-
-The vendored NVRTC kernels accept at most 383 timesteps (enough for the R01 128-review windows); the full-history
-protocol needs whole histories (up to ~1.7M rows in the user module). One CUDA block of 32 threads handles one
-(batch row, head); thread i keeps state row i (32 floats, the value index) in registers and walks the sequence, so the
-fork's per-row abs-max quantization is thread-local.
+"""Forward-only RWKV-7 WKV recurrence for arbitrary sequence length on CUDA in Triton,
+with optional per-row state quantization (the fork's int8/int4 card/note state). Inference only (no backward).
 
 Per step (identical to rwkv.model.rwkv_ops.single_timestep / reference_rwkv7, summation order aside):
     x_i   = sum_j S_ij kd_j
@@ -12,87 +7,70 @@ Per step (identical to rwkv.model.rwkv_ops.single_timestep / reference_rwkv7, su
     out_i = sum_j S'_ij r_j                 (output always from the unrounded update)
     S     = S if skip_t else Q(S')          (Q = per-row symmetric abs-max rounding when bits > 0)
 
-Registered as torch.ops.compress.wkv_q(r, k, v, w, a, kd, skip, bits) -> out; the schema is always defined (so the
-TorchScript model compiles on CPU too), the CUDA implementation only by register_cuda().
+Registered as torch.ops.compress.wkv_q(r, k, v, w, a, kd, skip, bits) -> out; the schema is always defined
+(so the TorchScript model compiles on CPU too), the CUDA implementation only by register_cuda().
 """
-import os
-from pathlib import Path
+
+from __future__ import annotations
 
 import torch
+import triton
+import triton.language as tl
 
 _defined = False
-_cuda = None
-_handles = []
+_registered_cuda = False
 
-SOURCE = r"""
-extern "C" __global__ void wkv_q(const float* __restrict__ r, const float* __restrict__ k,
-                                 const float* __restrict__ v, const float* __restrict__ w,
-                                 const float* __restrict__ a, const float* __restrict__ kd,
-                                 const unsigned char* __restrict__ skip, float* __restrict__ out,
-                                 const int B, const int T, const int H, const int bits) {
-    // One warp per (batch row, head); lane i owns state row i. The next step's inputs are prefetched into
-    // registers while the current step computes, which hides most of the global-memory latency.
-    const int bh = blockIdx.x;
-    const int b = bh / H;
-    const int h = bh - b * H;
-    const int i = threadIdx.x;
-    __shared__ float sr[32], sk[32], sw[32], sakd[32], skd[32];
-    float S[32];
-    float N[32];
-    #pragma unroll
-    for (int j = 0; j < 32; j++) S[j] = 0.0f;
-    const float qmax = bits == 8 ? 127.0f : 7.0f;
-    const long long stride = (long long)H * 32;
-    long long base = ((long long)b * T * H + h) * 32 + i;
-    float cr = 0.0f, ck = 0.0f, cw = 0.0f, ca = 0.0f, ckd = 0.0f, cv = 0.0f;
-    unsigned char cs = 0;
-    if (T > 0) {
-        cr = r[base]; ck = k[base]; cw = w[base]; ca = a[base]; ckd = kd[base]; cv = v[base];
-        cs = skip[(long long)b * T];
-    }
-    for (int t = 0; t < T; t++) {
-        sr[i] = cr;
-        sk[i] = ck;
-        sw[i] = cw;
-        skd[i] = ckd;
-        sakd[i] = ca * ckd;
-        const float vi = cv;
-        const unsigned char skip_t = cs;
-        const long long here = base;
-        __syncwarp();
-        if (t + 1 < T) {
-            base += stride;
-            cr = r[base]; ck = k[base]; cw = w[base]; ca = a[base]; ckd = kd[base]; cv = v[base];
-            cs = skip[(long long)b * T + t + 1];
-        }
-        float x = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 32; j++) x += S[j] * skd[j];
-        float o = 0.0f;
-        float m = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 32; j++) {
-            const float s = S[j] * sw[j] - x * sakd[j] + vi * sk[j];
-            N[j] = s;
-            o += s * sr[j];
-            m = fmaxf(m, fabsf(s));
-        }
-        out[here] = o;
-        if (!skip_t) {
-            if (bits > 0) {
-                float scale = m / qmax;
-                if (!(scale > 0.0f)) scale = 1.0f;
-                #pragma unroll
-                for (int j = 0; j < 32; j++) S[j] = fminf(fmaxf(rintf(N[j] / scale), -qmax), qmax) * scale;
-            } else {
-                #pragma unroll
-                for (int j = 0; j < 32; j++) S[j] = N[j];
-            }
-        }
-        __syncwarp();
-    }
-}
-"""
+
+@triton.jit
+def _wkv_q_kernel(
+    r_ptr,
+    k_ptr,
+    v_ptr,
+    w_ptr,
+    a_ptr,
+    kd_ptr,
+    skip_ptr,
+    out_ptr,
+    B,
+    T,
+    H,
+    BITS: tl.constexpr,
+):
+    bh = tl.program_id(0)
+    b = bh // H
+    h = bh - b * H
+
+    offs = tl.arange(0, 32)
+    S = tl.zeros((32, 32), dtype=tl.float32)
+
+    stride = H * 32
+    base = (b * T * H + h) * 32 + offs
+    qmax = 127.0 if BITS == 8 else 7.0
+
+    for t in range(T):
+        off = base + t * stride
+        r_vec = tl.load(r_ptr + off)
+        k_vec = tl.load(k_ptr + off)
+        v_vec = tl.load(v_ptr + off)
+        w_vec = tl.load(w_ptr + off)
+        a_vec = tl.load(a_ptr + off)
+        kd_vec = tl.load(kd_ptr + off)
+        skip_t = tl.load(skip_ptr + b * T + t) != 0
+
+        x = tl.sum(S * kd_vec[None, :], axis=1)
+        N = S * w_vec[None, :] - x[:, None] * (a_vec * kd_vec)[None, :] + v_vec[:, None] * k_vec[None, :]
+        o = tl.sum(N * r_vec[None, :], axis=1)
+        tl.store(out_ptr + off, o)
+
+        if BITS > 0:
+            m = tl.max(tl.abs(N), axis=1)
+            scale = m / qmax
+            scale = tl.where(scale > 0.0, scale, 1.0)
+            q = tl.extra.cuda.libdevice.rint(N / scale[:, None])
+            q = tl.clamp(q, -qmax, qmax) * scale[:, None]
+            S = tl.where(skip_t, S, q)
+        else:
+            S = tl.where(skip_t, S, N)
 
 
 def define():
@@ -103,44 +81,39 @@ def define():
     try:
         torch.ops.compress.wkv_q  # already defined in this process
     except (AttributeError, RuntimeError):
-        torch.library.define("compress::wkv_q",
-                             "(Tensor r, Tensor k, Tensor v, Tensor w, Tensor a, Tensor kd, Tensor skip, int bits) -> Tensor")
+        torch.library.define(
+            "compress::wkv_q",
+            "(Tensor r, Tensor k, Tensor v, Tensor w, Tensor a, Tensor kd, Tensor skip, int bits) -> Tensor",
+        )
     _defined = True
 
 
 def _forward(r, k, v, w, a, kd, skip, bits):
-    import cupy
     B, T, H, K = r.shape
     if K != 32:
         raise ValueError("head size must be 32")
     tensors = [x.float().contiguous() for x in (r, k, v, w, a, kd)]
-    skip = skip.to(torch.uint8).contiguous()
+    skip_u8 = skip.to(torch.uint8).contiguous()
     out = torch.empty_like(tensors[0])
     if B * H == 0 or T == 0:
         return out
-    with cupy.cuda.Device(r.device.index), cupy.cuda.ExternalStream(torch.cuda.current_stream(r.device).cuda_stream):
-        args = tuple(cupy.from_dlpack(x) for x in (*tensors, skip, out))
-        _cuda((B * H,), (32,), (*args, cupy.int32(B), cupy.int32(T), cupy.int32(H), cupy.int32(bits)))
+    _wkv_q_kernel[(B * H,)](*tensors, skip_u8, out, B, T, H, BITS=int(bits))
     return out
 
 
 def register_cuda():
-    global _cuda
+    global _registered_cuda
     define()
-    if _cuda is not None:
+    if _registered_cuda:
         return
-    if os.name == "nt":
-        directory = str(Path(torch.__file__).parent / "lib")
-        os.environ["PATH"] = directory + os.pathsep + os.environ["PATH"]
-        _handles.append(os.add_dll_directory(directory))
-    import cupy
-    _cuda = cupy.RawKernel(SOURCE, "wkv_q", options=("--std=c++14",))
     torch.library.impl("compress::wkv_q", "CUDA", _forward)
+    _registered_cuda = True
 
 
 def self_test(device="cuda", seed=0):
     """Compare against the float32 reference recurrence on random inputs incl. skips; returns max abs errors."""
     from rwkv.model.rwkv_ops import single_timestep
+
     g = torch.Generator().manual_seed(seed)
     B, T, H, K = 3, 300, 4, 32
     r, k, v, a, kd = (torch.randn(B, T, H, K, generator=g) * 0.3 for _ in range(5))
