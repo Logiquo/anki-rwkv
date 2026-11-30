@@ -772,7 +772,7 @@ def main():
             jobs = [(u, 0, 2025) for u in todo_uids]
             ctx = mp.get_context("spawn")
             with ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as ex:
-                for idx, item in enumerate(prefetch_map(ex, _worker_load_user_fp32, jobs, max_inflight=max(4, args.workers)), 1):
+                for idx, item in enumerate(prefetch_map(ex, _worker_load_user_fp32, jobs, depth=max(4, args.workers)), 1):
                     if item is None:
                         continue
                     uid, b_cpu, meta = item
