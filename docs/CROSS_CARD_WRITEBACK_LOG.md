@@ -486,3 +486,12 @@
     - Upgrade V2 (`unrolled + per-head + residual`): **`-0.0530%`** — `gap_4096p: -0.092%`
     - Upgrade V2 Dual (`card:0 + note:0`, `+0 B`): **`-0.0550%`** — **`gap_4096p: -0.100%`**
     - Proves cleanly that **both** mid-level (`deck:0 + note:0`, 60%) and global (`preset:0 + user:0`, 40%) parent streams supply massive non-redundant top-down signal once re-injected into `card:0` at Layer 0, while the extra WKV step itself contributes literal zero (`+0.0003%`)!
+- **`arm1_v2_card_and_note` (seed 2026, Multi-Seed Confirmation of `#1 EXP-009` Champion, paired against `arm0_ctl s2026`)**:
+  - Train: `78.1k rev/s`, 1,250 steps, `a_card` climbed `0.0271 → 0.0353` (peak `0.0408`), `a_note = 0.0115`.
+  - **100% Unbroken `eval_464` (`k4`, `0.275135`, identical to `main_k3` `0.275135`)**:
+    - **vs Frozen Base**: `rw_BCE = -0.0672% CI [-0.0828, -0.0490]`, `ua_BCE = -0.0768%`, `rw_CE = -0.0629%`, `AUC = +0.00026`, `wins = 379/464 (81.7%)`.
+    - **vs Matched Same-Seed Unfrozen `arm0_ctl` (s2026)**: **`rw_BCE = -0.0542% CI [-0.0665, -0.0417]`**, **`ua_BCE = -0.0501%`**, **`rw_CE = -0.0521%`**, **`AUC = +0.00021`**, **`wins = 357/464 (76.9%)`**, `gap_512_4095: -0.068%`, **`gap_4096p: -0.092%`**!
+  - **2-Seed Confirmation Summary (`s2025` & `s2026`)**:
+    - `s2025`: `-0.0550%` rw_BCE / `-0.0508%` ua_BCE / `-0.0527%` rw_CE (`75.9%` wins)
+    - `s2026`: `-0.0542%` rw_BCE / `-0.0501%` ua_BCE / `-0.0521%` rw_CE (`76.9%` wins)
+    - **2-Seed Mean: `-0.0546% ± 0.0004%` rw_BCE, `-0.0505% ± 0.0004%` ua_BCE, `-0.0524% ± 0.0003%` rw_CE, `76.4%` wins — ZERO bifurcation variance (inter-seed spread = `0.0008%`, 68× smaller than the signal)!**
