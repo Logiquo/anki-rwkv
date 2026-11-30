@@ -144,3 +144,29 @@
   - **Held-out Attention & Indexer Diagnostics**:
     - `null_alpha = 0.6984`, **`recall_at_3 = 0.6350`** (+4.5 pts vs `EXP-004`), `same_note = 0.0542`, `same_deck_only = 0.1619`, `diff_deck = 0.0854`.
 - **Next Step**: Profile Stage 2 GPU overhead briefly (check for compute-equivalent speedups), then launch `EXP-005` — Stage 2a Push Eager Write-Back initialized from `exp004b-stage1-balanced/stage1.pth`.
+
+---
+
+## EXP-005 — Stage 2a Push Eager Write-Back (Frozen Trunk, Warm-Started from `EXP-004b`) (2026-11-30)
+
+- **Commit**: `614aec8b` (`git_dirty: false`)
+- **Config**: Frozen `sm130io` (`unfreeze=none`), `WriteIndexer` initialized from `exp004b-stage1-balanced/stage1.pth`, `WriteGenerator` (`hidden=128`, exact linear-in-$g$ WKV gate parameterization), `screen_train` 2,000 users, `--max-chunks-per-user 16`, `chunk_reviews=4096`, `batch_users=8`, `W=64`, `K_top=3`, `K_rand=2`, `lr_idx=3e-4`, `lr_write=5e-4`, `gate_reg=0.0`, BF16.
+- **Training Stats**: `2,291` steps, `70,732,761` raw reviews, `713.1 s` (`99,188 raw rev/s`), final `g_mean=0.762`, `g>0.5=0.828`, `s_null=1.063`.
+- **Held-Out 464-User Evaluation (`artifacts/cross-card-wb/exp005-stage2a-frozen/summary.json`, paired vs `EXP-003`)**:
+  - **`tau = 0.00`** (`95,598,701` edges, `107,459 raw rev/s`):
+    - **Review-weighted Instant Binary LogLoss**: `0.280310` vs `0.280452` (**`-0.0506%`**, 95% CI **`[-0.0657%, -0.0352%]`** — beat Stage 1 Teacher `-0.0428%`!)
+    - **User-averaged Instant Binary LogLoss**: `0.274247` vs `0.274252` (`-0.0019%`, 95% CI `[-0.0100%, +0.0057%]`)
+    - **Review-weighted Instant 4-class CE**: `0.529468` vs `0.529640` (**`-0.0325%`**, 95% CI `[-0.0420%, -0.0222%]`)
+    - **User-averaged Within-User Instant AUC**: `0.844047` vs `0.844092` (`-0.000045`, 95% CI `[-0.000165, +0.000034]`)
+  - **`tau = 0.50`** (`85,752,149` edges, `107,912 raw rev/s`):
+    - **Review-weighted Instant Binary LogLoss**: `0.280314` (**`-0.0491%`**, 95% CI `[-0.0643%, -0.0341%]`)
+    - **Review-weighted Instant 4-class CE**: `0.529472` (`-0.0317%`)
+  - **Length-Stratified Breakdown (`tau=0.00`, 222/464 users improved)**:
+    - Shortest 150 (`3.7k–16.6k` rev): `rw_BCE +0.0278%`, `ua_BCE +0.0307%`, `g_mean=0.804`
+    - Middle 164 (`16.6k–52.2k` rev): `rw_BCE +0.0107%`, `ua_BCE +0.0227%`, `g_mean=0.781`
+    - Longest 150 (`52.2k–860.5k` rev): **`rw_BCE -0.0663%`**, **`ua_BCE -0.0394%`**, `g_mean=0.826`
+- **Red Flags Requiring Immediate Scientific Diagnosis**:
+  1. Within-user AUC dropped slightly (`-0.000045`) even though `rw_BCE` improved `-0.0506%`;
+  2. Gain concentrates exclusively in `longest 150` users (`>32,768` rev, which experience zero-state chunk resets under `eval_chunk=32768`, whereas `sm130io` was trained with carried-state!).
+  3. `g_mean` drifted up to `0.80` (`90%` of Top-3 edges pass `tau=0.5`).
+- **Next Step**: Run `scripts/diagnose_exp005.py` to separate (a) chunk-reset / cold-start compensation vs unbroken Segment-0 gain, (b) targeted card-to-card Push vs randomly permuted target cards, and (c) calibration shift vs discrimination, BEFORE deciding our next architectural & training iteration (including carried-state training/eval & wider window `W`).
