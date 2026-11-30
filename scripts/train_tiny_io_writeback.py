@@ -92,27 +92,135 @@ def load_sm130io(ckpt_path: Path, device="cuda", dtype=torch.bfloat16):
 
 # ---- Worker functions (must be top-level for spawn multiprocessing) ----
 
-def _worker_prepare_train_batch(job):
-    """Build one training batch of `B` user chunks on CPU worker."""
+def _streaming_train_worker(worker_id, user_shard, chunk_reviews, batch_users, W, seed, dtype_str,
+                            exclude_same_note, max_chunks_per_user, out_queue, stop_event):
+    """Stream batches from a disjoint user shard, reading get_rwkv_data(uid) EXACTLY ONCE per user."""
     os.environ["EXPERTIUM_END_TO_START"] = "1"
     torch.multiprocessing.set_sharing_strategy("file_system")
     torch.set_num_threads(1)
-    user_slices, W, seed, dtype_str, exclude_same_note = job
     dtype = torch.bfloat16 if dtype_str == "bf16" else torch.float32
-    samples = []
-    raw_reviews = 0
-    for uid, start, end in user_slices:
-        df = get_rwkv_data(DATA_PATH, uid)
-        seg = df.iloc[start:end].copy()
-        if len(seg) < 4:
-            continue
-        raw_reviews += len(seg)
-        samples.append(create_sample(uid, seg, [], dtype, torch.device("cpu")))
-    if not samples:
-        return None
-    batch = prepare(samples, seed=seed)
-    meta = build_writeback_meta(samples, W=W, exclude_same_note=exclude_same_note)
-    return batch, meta, raw_reviews
+    rng = random.Random(seed + worker_id * 100003)
+
+    user_iter = iter(user_shard)
+    # Active slots: list of (uid, df, chunk_starts_deque)
+    active = []
+
+    def _refill():
+        while len(active) < batch_users:
+            uid = next(user_iter, None)
+            if uid is None:
+                break
+            df = get_rwkv_data(DATA_PATH, uid)
+            n = len(df)
+            starts = [st for st in range(0, n, chunk_reviews) if min(n, st + chunk_reviews) - st >= 64]
+            if not starts:
+                continue
+            if max_chunks_per_user > 0 and len(starts) > max_chunks_per_user:
+                starts = rng.sample(starts, max_chunks_per_user)
+                starts.sort()
+            rng.shuffle(starts)
+            active.append((uid, df, deque(starts)))
+
+    try:
+        _refill()
+        batch_idx = 0
+        while active and not stop_event.is_set():
+            samples = []
+            raw_reviews = 0
+            next_active = []
+            for uid, df, q in active:
+                st = q.popleft()
+                ed = min(len(df), st + chunk_reviews)
+                seg = df.iloc[st:ed].copy()
+                raw_reviews += len(seg)
+                samples.append(create_sample(uid, seg, [], dtype, torch.device("cpu")))
+                if q:
+                    next_active.append((uid, df, q))
+            active = next_active
+            _refill()
+            if not samples:
+                continue
+            batch = prepare(samples, seed=seed + worker_id * 1000000 + batch_idx)
+            meta = build_writeback_meta(samples, W=W, exclude_same_note=exclude_same_note)
+            batch_idx += 1
+            while not stop_event.is_set():
+                try:
+                    out_queue.put((batch, meta, raw_reviews), timeout=1.0)
+                    break
+                except Exception:
+                    continue
+    finally:
+        try:
+            out_queue.put(None, timeout=5.0)
+        except Exception:
+            pass
+
+
+def iter_streaming_train_batches(
+    train_users: list[int],
+    chunk_reviews: int,
+    batch_users: int,
+    W: int,
+    seed: int,
+    dtype_str: str,
+    exclude_same_note: bool,
+    workers: int,
+    max_chunks_per_user: int = 0,
+    max_steps: int = 0,
+):
+    """Yield (batch, meta, raw_reviews) reading each user's parquet/features ONCE across parallel workers."""
+    rng = random.Random(seed)
+    users = list(train_users)
+    rng.shuffle(users)
+    n_workers = max(1, min(workers, len(users)))
+    shards = [users[i::n_workers] for i in range(n_workers)]
+
+    ctx = mp.get_context("spawn")
+    out_q = ctx.Queue(maxsize=max(8, n_workers * 2))
+    stop_ev = ctx.Event()
+    procs = [
+        ctx.Process(
+            target=_streaming_train_worker,
+            args=(wid, shards[wid], chunk_reviews, batch_users, W, seed, dtype_str,
+                  exclude_same_note, max_chunks_per_user, out_q, stop_ev),
+            daemon=True,
+        )
+        for wid in range(n_workers)
+    ]
+    for p in procs:
+        p.start()
+
+    done_workers = 0
+    yielded = 0
+    try:
+        while done_workers < n_workers:
+            item = out_q.get()
+            if item is None:
+                done_workers += 1
+                continue
+            yield item
+            yielded += 1
+            if max_steps > 0 and yielded >= max_steps:
+                stop_ev.set()
+                break
+    finally:
+        stop_ev.set()
+        for p in procs:
+            p.join(timeout=3.0)
+            if p.is_alive():
+                p.terminate()
+
+
+def estimate_train_steps(train_users: list[int], chunk_reviews: int, batch_users: int, max_chunks_per_user: int = 0, max_steps: int = 0) -> int:
+    lengths = _scan_user_lengths(train_users)
+    tot_chunks = 0
+    for u in train_users:
+        n_c = sum(1 for st in range(0, lengths[u], chunk_reviews) if min(lengths[u], st + chunk_reviews) - st >= 64)
+        if max_chunks_per_user > 0:
+            n_c = min(n_c, max_chunks_per_user)
+        tot_chunks += n_c
+    est = max(1, math.ceil(tot_chunks / max(batch_users, 1)))
+    return min(est, max_steps) if max_steps > 0 else est
 
 
 def _worker_prepare_eval_user(job):
@@ -471,31 +579,24 @@ def run_stage1(args, pools):
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
 
     train_users = pools[args.train_pool][: args.train_limit] if args.train_limit > 0 else pools[args.train_pool]
-    jobs = build_train_jobs(
-        train_users, args.chunk_reviews, args.batch_users, args.W, args.seed,
-        args.dtype, args.exclude_same_note, args.max_chunks_per_user, args.max_steps,
-    )
-    total_steps = len(jobs) * args.epochs
-    print(f"[Stage 1] train_users={len(train_users)}, jobs/epoch={len(jobs)}, total_steps={total_steps}, W={args.W}, lr={args.lr}", flush=True)
+    est_steps_per_ep = estimate_train_steps(train_users, args.chunk_reviews, args.batch_users, args.max_chunks_per_user, args.max_steps)
+    total_steps = est_steps_per_ep * args.epochs
+    print(f"[Stage 1] train_users={len(train_users)}, est_steps/epoch={est_steps_per_ep}, total_steps={total_steps}, W={args.W}, lr={args.lr}, workers={args.workers}", flush=True)
 
     t_start = time.perf_counter()
     step = 0
     tot_raw = 0
     log_hist = []
-    ctx = mp.get_context("spawn")
 
     for ep in range(args.epochs):
-        ep_jobs = jobs if ep == 0 else build_train_jobs(
+        stream = iter_streaming_train_batches(
             train_users, args.chunk_reviews, args.batch_users, args.W, args.seed + ep * 1000,
-            args.dtype, args.exclude_same_note, args.max_chunks_per_user, args.max_steps,
+            args.dtype, args.exclude_same_note, args.workers, args.max_chunks_per_user, args.max_steps,
         )
-        with ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
-            for item in prefetch_map(pool, _worker_prepare_train_batch, ep_jobs, depth=args.workers * 2):
-                if item is None:
-                    continue
-                batch_cpu, meta_cpu, n_raw = item
+        for batch_cpu, meta_cpu, n_raw in stream:
                 batch = batch_cpu.to("cuda")
                 meta = meta_cpu.to("cuda", non_blocking=True)
+                del batch_cpu, meta_cpu
 
                 lr_now = cosine_lr(step, total_steps, args.lr, warmup=min(100, total_steps // 10))
                 for pg in opt.param_groups:
@@ -627,15 +728,12 @@ def run_stage2(args, pools):
     opt = torch.optim.AdamW(param_groups, weight_decay=args.weight_decay)
 
     train_users = pools[args.train_pool][: args.train_limit] if args.train_limit > 0 else pools[args.train_pool]
-    jobs = build_train_jobs(
-        train_users, args.chunk_reviews, args.batch_users, args.W, args.seed,
-        args.dtype, args.exclude_same_note, args.max_chunks_per_user, args.max_steps,
-    )
-    total_steps = len(jobs) * args.epochs
+    est_steps_per_ep = estimate_train_steps(train_users, args.chunk_reviews, args.batch_users, args.max_chunks_per_user, args.max_steps)
+    total_steps = est_steps_per_ep * args.epochs
     print(
         f"[Stage 2] control_only={args.control_only} unfreeze={args.unfreeze} | "
-        f"train_users={len(train_users)}, jobs/epoch={len(jobs)}, total_steps={total_steps}, "
-        f"W={args.W}, K_top={args.k_top}, K_rand={args.k_rand}, gate_reg={args.gate_reg}",
+        f"train_users={len(train_users)}, est_steps/epoch={est_steps_per_ep}, total_steps={total_steps}, "
+        f"W={args.W}, K_top={args.k_top}, K_rand={args.k_rand}, gate_reg={args.gate_reg}, workers={args.workers}",
         flush=True,
     )
 
@@ -644,21 +742,17 @@ def run_stage2(args, pools):
     tot_raw = 0
     log_hist = []
     gen = torch.Generator(device="cuda").manual_seed(args.seed + 777)
-    ctx = mp.get_context("spawn")
     model.eval() if args.unfreeze == "none" else model.train()
 
     for ep in range(args.epochs):
-        ep_jobs = jobs if ep == 0 else build_train_jobs(
+        stream = iter_streaming_train_batches(
             train_users, args.chunk_reviews, args.batch_users, args.W, args.seed + ep * 1000,
-            args.dtype, args.exclude_same_note, args.max_chunks_per_user, args.max_steps,
+            args.dtype, args.exclude_same_note, args.workers, args.max_chunks_per_user, args.max_steps,
         )
-        with ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
-            for item in prefetch_map(pool, _worker_prepare_train_batch, ep_jobs, depth=args.workers * 2):
-                if item is None:
-                    continue
-                batch_cpu, meta_cpu, n_raw = item
+        for batch_cpu, meta_cpu, n_raw in stream:
                 batch = batch_cpu.to("cuda")
                 meta = meta_cpu.to("cuda", non_blocking=True)
+                del batch_cpu, meta_cpu
 
                 for pg in opt.param_groups:
                     pg["lr"] = cosine_lr(step, total_steps, pg["base_lr"], warmup=min(100, total_steps // 10))
