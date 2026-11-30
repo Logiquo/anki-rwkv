@@ -58,6 +58,10 @@ def forward(r, k, v, w, a, kd, skip):
     return triton_wkv.wkv_forward(r, k, v, w, a, kd, skip, chunk_len=_checkpoint_length)
 
 
+def forward_with_state(r, k, v, w, a, kd, skip, state0):
+    return triton_wkv.wkv_forward_with_state(r, k, v, w, a, kd, skip, state0, chunk_len=_checkpoint_length)
+
+
 def backward(r, k, v, w, a, kd, skip, states, grad):
     return triton_wkv.wkv_backward(r, k, v, w, a, kd, skip, states, grad, chunk_len=_checkpoint_length)
 

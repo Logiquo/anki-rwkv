@@ -87,6 +87,66 @@ def _wkv_forward_kernel(
 
 
 @triton.jit
+def _wkv_forward_with_state_kernel(
+    r_ptr,
+    k_ptr,
+    v_ptr,
+    w_ptr,
+    a_ptr,
+    kd_ptr,
+    skip_ptr,
+    state0_ptr,
+    out_ptr,
+    ckpt_ptr,
+    final_ptr,
+    B,
+    T,
+    H,
+    L,
+    K: tl.constexpr,
+    CHUNK_LEN: tl.constexpr,
+):
+    b = tl.program_id(0)
+    h = tl.program_id(1)
+
+    offs_k = tl.arange(0, K)
+    st_off = ((b * H + h) * K + offs_k[:, None]) * K + offs_k[None, :]
+    state = tl.load(state0_ptr + st_off).to(tl.float32)
+
+    base_vec = (b * T * H + h) * K + offs_k
+    stride_t = H * K
+    ckpt_base = ((b * L * H + h) * K + offs_k[:, None]) * K + offs_k[None, :]
+    ckpt_stride_l = H * K * K
+
+    for t in range(T):
+        if t % CHUNK_LEN == 0:
+            l = t // CHUNK_LEN
+            tl.store(ckpt_ptr + ckpt_base + l * ckpt_stride_l, state)
+
+        vec_off = base_vec + t * stride_t
+        r_vec = tl.load(r_ptr + vec_off).to(tl.float32)
+        k_vec = tl.load(k_ptr + vec_off).to(tl.float32)
+        v_vec = tl.load(v_ptr + vec_off).to(tl.float32)
+        w_vec = tl.load(w_ptr + vec_off).to(tl.float32)
+        a_vec = tl.load(a_ptr + vec_off).to(tl.float32)
+        kd_vec = tl.load(kd_ptr + vec_off).to(tl.float32)
+        skip = tl.load(skip_ptr + b * T + t) != 0
+
+        state_k_dot = tl.sum(state * kd_vec[None, :], axis=1)
+        new_state = (
+            state * w_vec[None, :]
+            - state_k_dot[:, None] * (a_vec * kd_vec)[None, :]
+            + v_vec[:, None] * k_vec[None, :]
+        )
+        out_vec = tl.sum(new_state * r_vec[None, :], axis=1)
+        tl.store(out_ptr + vec_off, out_vec.to(out_ptr.dtype.element_ty))
+
+        state = tl.where(skip, state, new_state)
+
+    tl.store(final_ptr + st_off, state)
+
+
+@triton.jit
 def _wkv_backward_kernel(
     r_ptr,
     k_ptr,
@@ -297,6 +357,73 @@ def _wkv_forward_time_parallel_final_kernel(
         state = tl.load(partial_add_ptr + in_off)
     else:
         state = tl.zeros((K, K), dtype=tl.float32)
+
+    base_vec = (b * T * H + h) * K + offs_k
+    stride_t = H * K
+    ckpt_base = ((b * L * H + h) * K + offs_k[:, None]) * K + offs_k[None, :]
+    ckpt_stride_l = H * K * K
+
+    for t in range(start_t, end_t):
+        if t % CHUNK_LEN == 0:
+            tl.store(ckpt_ptr + ckpt_base + (t // CHUNK_LEN) * ckpt_stride_l, state)
+
+        vec_off = base_vec + t * stride_t
+        r_vec = tl.load(r_ptr + vec_off).to(tl.float32)
+        k_vec = tl.load(k_ptr + vec_off).to(tl.float32)
+        v_vec = tl.load(v_ptr + vec_off).to(tl.float32)
+        w_vec = tl.load(w_ptr + vec_off).to(tl.float32)
+        a_vec = tl.load(a_ptr + vec_off).to(tl.float32)
+        kd_vec = tl.load(kd_ptr + vec_off).to(tl.float32)
+        skip = tl.load(skip_ptr + b * T + t) != 0
+
+        state_k_dot = tl.sum(state * kd_vec[None, :], axis=1)
+        new_state = (
+            state * w_vec[None, :]
+            - state_k_dot[:, None] * (a_vec * kd_vec)[None, :]
+            + v_vec[:, None] * k_vec[None, :]
+        )
+        out_vec = tl.sum(new_state * r_vec[None, :], axis=1)
+        tl.store(out_ptr + vec_off, out_vec.to(out_ptr.dtype.element_ty))
+
+        state = tl.where(skip, state, new_state)
+
+
+@triton.jit
+def _wkv_forward_time_parallel_final_with_state_kernel(
+    r_ptr,
+    k_ptr,
+    v_ptr,
+    w_ptr,
+    a_ptr,
+    kd_ptr,
+    skip_ptr,
+    state0_ptr,
+    out_ptr,
+    partial_add_ptr,
+    ckpt_ptr,
+    B,
+    T,
+    H,
+    COARSE,
+    M,
+    L,
+    K: tl.constexpr,
+    CHUNK_LEN: tl.constexpr,
+):
+    b = tl.program_id(0)
+    h = tl.program_id(1)
+    chunk_i = tl.program_id(2)
+
+    offs_k = tl.arange(0, K)
+    start_t = chunk_i * COARSE
+    end_t = tl.minimum(T, (chunk_i + 1) * COARSE)
+
+    if chunk_i > 0:
+        in_off = (((b * M + (chunk_i - 1)) * H + h) * K + offs_k[:, None]) * K + offs_k[None, :]
+        state = tl.load(partial_add_ptr + in_off)
+    else:
+        st_off = ((b * H + h) * K + offs_k[:, None]) * K + offs_k[None, :]
+        state = tl.load(state0_ptr + st_off).to(tl.float32)
 
     base_vec = (b * T * H + h) * K + offs_k
     stride_t = H * K
@@ -705,6 +832,53 @@ def wkv_forward(
             r, k, v, w, a, kd, skip, out, checkpoints, B, T, H, L, K=K, CHUNK_LEN=tile
         )
     return out, checkpoints
+
+
+def wkv_forward_with_state(
+    r: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    w: torch.Tensor,
+    a: torch.Tensor,
+    kd: torch.Tensor,
+    skip: torch.Tensor,
+    state0: torch.Tensor,
+    chunk_len: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Triton WKV forward started from float32 `state0` [B, H, K, K]; returns (out, checkpoints, final_state)."""
+    inputs = (r, k, v, w, a, kd)
+    B, T, H, K = validate(inputs, skip)
+    tile = _checkpoint_length if chunk_len is None else int(chunk_len)
+    if tile not in (8, 16, 32):
+        raise ValueError("Checkpoint tile must be 8, 16, or 32")
+    st0 = state0.detach().to(device=r.device, dtype=torch.float32).contiguous()
+    if tuple(st0.shape) != (B, H, K, K):
+        raise ValueError(f"Expected state0 shape {(B, H, K, K)}, got {tuple(st0.shape)}")
+
+    L = (T + tile - 1) // tile
+    out = torch.empty_like(r)
+    checkpoints = torch.empty((B, L, H, K, K), device=r.device, dtype=torch.float32)
+
+    if T >= 3 * BASE_COARSE_FORWARD:
+        M = (T + BASE_COARSE_FORWARD - 1) // BASE_COARSE_FORWARD
+        partial_mul = torch.empty((B, M, H, K, K), device=r.device, dtype=torch.float32)
+        partial_add = torch.empty((B, M, H, K, K), device=r.device, dtype=torch.float32)
+        _wkv_forward_time_parallel_base_kernel[(B, H, M)](
+            k, v, w, a, kd, skip, partial_mul, partial_add, B, T, H, BASE_COARSE_FORWARD, M, K=K
+        )
+        partial_add[:, 0] = torch.matmul(st0, partial_mul[:, 0]) + partial_add[:, 0]
+        _rwkv7_scan(partial_mul, partial_add, forward_dir=True)
+        final_state = partial_add[:, M - 1].contiguous()
+        _wkv_forward_time_parallel_final_with_state_kernel[(B, H, M)](
+            r, k, v, w, a, kd, skip, st0, out, partial_add, checkpoints,
+            B, T, H, BASE_COARSE_FORWARD, M, L, K=K, CHUNK_LEN=tile,
+        )
+    else:
+        final_state = torch.empty((B, H, K, K), device=r.device, dtype=torch.float32)
+        _wkv_forward_with_state_kernel[(B, H)](
+            r, k, v, w, a, kd, skip, st0, out, checkpoints, final_state, B, T, H, L, K=K, CHUNK_LEN=tile
+        )
+    return out, checkpoints, final_state
 
 
 def wkv_backward(
