@@ -474,3 +474,15 @@
     - **vs `arm1_v2_unrolled` (card-only)**: `rw_BCE = -0.0020% CI [-0.0068, +0.0011]`, `ua_BCE = -0.0006%`, `rw_CE = -0.0006%`, `wins = 243/464 (52.4%)` — **FAILS** pre-registered `-0.003%` and CI-excludes-0 kill rule!
     - **vs `arm1_v2_card_and_note` (dual-stream `+0 B`, ZERO cross-card indexing)**: **`rw_BCE = -0.0000% CI [-0.0061, +0.0040]`**, `ua_BCE = +0.0015%`, `wins = 206/464 (44.4% — loses majority of users!)`.
   - **Formal Closure Verdict on Cross-Card `B → A` Push**: Definitively closed & superseded! Both frozen (`EXP-007b`: `-0.0011%`) and unfrozen stacked on top of `arm1_v2` (`EXP-009c`: `-0.0020%` ns vs card-only, `0.0000%` vs `card+note`), sparse cross-card `B → A` push adds no significant gain beyond `+0 B` private Top-Down Self-Replace (`card:0 + note:0`).
+- **`ablation_hnote0` (seed 2025, Causal Ablation Rung 3: exact same `SelfReplaceWriterV1` & 2nd virtual WKV step into `card:0`, reading `h_note0` = `card:0+deck:0+note:0` BEFORE `preset:0+user:0`)**:
+  - Train: `124.9k rev/s`, `a_eff` climbed `0.00540 → 0.01718` (final `0.01436`).
+  - **100% Unbroken `eval_464` (`k4`, `0.275199`, identical to `main_k3` `0.275199`)**:
+    - **vs Frozen Base**: `rw_BCE = -0.0439% CI [-0.0597, -0.0256]`, `ua_BCE = -0.0569%`, `rw_CE = -0.0386%`, `AUC = +0.00020`, `wins = 347/464 (74.8%)`.
+    - **vs Unfrozen `arm0_ctl` (s2025)**: **`rw_BCE = -0.0291% CI [-0.0403, -0.0181]`**, `ua_BCE = -0.0281%`, `rw_CE = -0.0275%`, `AUC = +0.00012`, `wins = 310/464 (66.8%)`, `gap_512_4095: -0.043%`, **`gap_4096p: -0.053%`**!
+  - **Complete 3-Rung Causal Attribution Staircase (`eval_464`, same seed 2025, same `+0 B/card` writer into `card:0`)**:
+    - Rung 1 `h_card0` (extra WKV step null): **`+0.0003%` (0%)** — `gap_4096p: +0.001%`
+    - Rung 2 `h_note0` (`+ deck:0 + note:0`): **`-0.0291%` (60%)** — `gap_4096p: -0.053%`
+    - Rung 3 `h_sup` (`+ preset:0 + user:0`, V1): **`-0.0489%` (100%)** — `gap_4096p: -0.079%`
+    - Upgrade V2 (`unrolled + per-head + residual`): **`-0.0530%`** — `gap_4096p: -0.092%`
+    - Upgrade V2 Dual (`card:0 + note:0`, `+0 B`): **`-0.0550%`** — **`gap_4096p: -0.100%`**
+    - Proves cleanly that **both** mid-level (`deck:0 + note:0`, 60%) and global (`preset:0 + user:0`, 40%) parent streams supply massive non-redundant top-down signal once re-injected into `card:0` at Layer 0, while the extra WKV step itself contributes literal zero (`+0.0003%`)!
