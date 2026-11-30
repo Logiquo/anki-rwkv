@@ -368,3 +368,9 @@
     - **vs Frozen Base**: **`rw_BCE = -0.0223% CI [-0.0311, -0.0114]`**, `ua_BCE = -0.0355%`, `rw_CE = -0.0198%`, **`AUC = +0.00013`**, `wins = 346/464 (74.6%)`.
     - **vs Unfrozen `arm0_ctl`**: **`rw_BCE = -0.0075% CI [-0.0096, -0.0056]`**, `ua_BCE = -0.0067%`, `rw_CE = -0.0087%`, **`AUC = +0.00005`**, `wins = 301/464 (64.9%)`.
     - **ZERO quantization loss** (`0.0000%` difference from FP32!).
+- **`arm3_native_c2_card1` (seed 2025, Native `w64-c2-d2p1u1`, `+1,024 B/card` `+100%` card state upper-bound anchor)**:
+  - Train: `145.7k rev/s`; Eval: `128.2k rev/s`, `rw_BCE = 0.275267`.
+  - **vs Frozen Base**: `rw_BCE = -0.0191% CI [-0.0272, -0.0092]`, `ua_BCE = -0.0347%`, `rw_CE = -0.0147%`, `AUC = +0.00010`, `wins = 330/464 (71.1%)`.
+  - **vs Unfrozen `arm0_ctl`**: `rw_BCE = -0.0043% CI [-0.0062, -0.0023]`, `ua_BCE = -0.0059%`, `rw_CE = -0.0036%`, `AUC = +0.00003`, `wins = 299/464 (64.4%)`.
+    - Gaps vs `arm0_ctl`: `gap_1_15: -0.003%`, `gap_16_63: -0.001%`, `gap_64_511: -0.002%`, `gap_512_4095: -0.006%`, `gap_4096p: -0.008%`.
+  - **Head-to-Head `arm2_snapshot_16b(s8)` vs `arm3_native_c2_card1`**: **`rw_BCE = -0.0032% CI [-0.0059, -0.0008]`**, **`rw_CE = -0.0050%`**, `AUC = +0.00002` (`gap_64_511: -0.0040%`, `gap_512_4095: -0.0050%`, `gap_4096p: -0.0036%`) — **`+16 B/card` int8 zero-decay snapshot SIGNIFICANTLY BEATS full `+1,024 B/card` native `card:1` at 64× lower state cost!**
