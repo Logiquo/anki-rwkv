@@ -914,29 +914,45 @@ def wkv_backward(
     da = torch.empty_like(a)
     dkd = torch.empty_like(kd)
 
+    # Cap backward recomputation scratch (buf_s + buf_p) to <= 256 MiB via bit-exact B-chunking:
+    # prevents multi-GiB OOMs when a user has tens of thousands of short cards in one bucket!
+    max_scratch_bytes = 256 * 1024 * 1024
     if T >= 3 * BASE_COARSE_BACKWARD and BASE_COARSE_BACKWARD % tile == 0:
         M = (T + BASE_COARSE_BACKWARD - 1) // BASE_COARSE_BACKWARD
-        partial_mul = torch.empty((B, M, H, K, K), device=r.device, dtype=torch.float32)
-        partial_add = torch.empty((B, M, H, K, K), device=r.device, dtype=torch.float32)
-        _wkv_backward_time_parallel_base_kernel[(B, H, M)](
-            grad, r, w, a, kd, skip, partial_mul, partial_add, B, T, H, BASE_COARSE_BACKWARD, M, K=K
-        )
-        _rwkv7_scan(partial_mul, partial_add, forward_dir=False)
-        buf_s = torch.empty((B * H * M, tile, K, K), device=r.device, dtype=torch.float32)
-        buf_p = torch.empty((B * H * M, tile, K, K), device=r.device, dtype=torch.float32)
-        _wkv_backward_time_parallel_final_kernel[(B, H, M)](
-            grad, r, k, v, w, a, kd, skip, partial_add, states, buf_s, buf_p,
-            dr, dk, dv, dw, da, dkd,
-            B, T, H, BASE_COARSE_BACKWARD, M, L, K=K, CHUNK_LEN=tile,
-        )
+        bytes_per_b = H * M * tile * K * K * 8
+        b_chunk = max(1, min(B, max_scratch_bytes // max(1, bytes_per_b)))
+        buf_s = torch.empty((b_chunk * H * M, tile, K, K), device=r.device, dtype=torch.float32)
+        buf_p = torch.empty((b_chunk * H * M, tile, K, K), device=r.device, dtype=torch.float32)
+        for b0 in range(0, B, b_chunk):
+            b1 = min(B, b0 + b_chunk)
+            bc = b1 - b0
+            partial_mul = torch.empty((bc, M, H, K, K), device=r.device, dtype=torch.float32)
+            partial_add = torch.empty((bc, M, H, K, K), device=r.device, dtype=torch.float32)
+            _wkv_backward_time_parallel_base_kernel[(bc, H, M)](
+                grad[b0:b1], r[b0:b1], w[b0:b1], a[b0:b1], kd[b0:b1], skip[b0:b1],
+                partial_mul, partial_add, bc, T, H, BASE_COARSE_BACKWARD, M, K=K
+            )
+            _rwkv7_scan(partial_mul, partial_add, forward_dir=False)
+            _wkv_backward_time_parallel_final_kernel[(bc, H, M)](
+                grad[b0:b1], r[b0:b1], k[b0:b1], v[b0:b1], w[b0:b1], a[b0:b1], kd[b0:b1], skip[b0:b1],
+                partial_add, states[b0:b1], buf_s, buf_p,
+                dr[b0:b1], dk[b0:b1], dv[b0:b1], dw[b0:b1], da[b0:b1], dkd[b0:b1],
+                bc, T, H, BASE_COARSE_BACKWARD, M, L, K=K, CHUNK_LEN=tile,
+            )
     else:
-        buf_s = torch.empty((B * H, tile, K, K), device=r.device, dtype=torch.float32)
-        buf_p = torch.empty((B * H, tile, K, K), device=r.device, dtype=torch.float32)
-        _wkv_backward_kernel[(B, H)](
-            r, k, v, w, a, kd, skip, grad, states, buf_s, buf_p,
-            dr, dk, dv, dw, da, dkd,
-            B, T, H, L, K=K, CHUNK_LEN=tile,
-        )
+        bytes_per_b = H * tile * K * K * 8
+        b_chunk = max(1, min(B, max_scratch_bytes // max(1, bytes_per_b)))
+        buf_s = torch.empty((b_chunk * H, tile, K, K), device=r.device, dtype=torch.float32)
+        buf_p = torch.empty((b_chunk * H, tile, K, K), device=r.device, dtype=torch.float32)
+        for b0 in range(0, B, b_chunk):
+            b1 = min(B, b0 + b_chunk)
+            bc = b1 - b0
+            _wkv_backward_kernel[(bc, H)](
+                r[b0:b1], k[b0:b1], v[b0:b1], w[b0:b1], a[b0:b1], kd[b0:b1], skip[b0:b1],
+                grad[b0:b1], states[b0:b1], buf_s, buf_p,
+                dr[b0:b1], dk[b0:b1], dv[b0:b1], dw[b0:b1], da[b0:b1], dkd[b0:b1],
+                bc, T, H, L, K=K, CHUNK_LEN=tile,
+            )
     return dr, dk, dv, dw, da, dkd
 
 
