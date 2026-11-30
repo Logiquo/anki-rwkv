@@ -334,7 +334,7 @@ def evaluate_users(
             u_ys = []
 
             for batch_cpu, meta_cpu, _ in segs:
-                batch = batch_cpu.to("cuda", non_blocking=True)
+                batch = batch_cpu.to("cuda")
                 if mode == "base":
                     _, p_logits = forward_variant_with_hidden(model, batch)
                 elif mode == "stage1":
@@ -470,7 +470,7 @@ def run_stage1(args, pools):
                 if item is None:
                     continue
                 batch_cpu, meta_cpu, n_raw = item
-                batch = batch_cpu.to("cuda", non_blocking=True)
+                batch = batch_cpu.to("cuda")
                 meta = meta_cpu.to("cuda", non_blocking=True)
 
                 lr_now = cosine_lr(step, total_steps, args.lr, warmup=min(100, total_steps // 10))
@@ -633,7 +633,7 @@ def run_stage2(args, pools):
                 if item is None:
                     continue
                 batch_cpu, meta_cpu, n_raw = item
-                batch = batch_cpu.to("cuda", non_blocking=True)
+                batch = batch_cpu.to("cuda")
                 meta = meta_cpu.to("cuda", non_blocking=True)
 
                 for pg in opt.param_groups:
