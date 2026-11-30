@@ -596,4 +596,23 @@
   - **Untouched `fresh_268` (`14,863,740` labels)**: Pure FP32 `-0.1060% CI [-0.1403, -0.0784]`; `f32+s8+fp16sh` `-0.1067% CI [-0.1413, -0.0789]` (`RET 100.6%`); **`w8+s8+fp16sh` `-0.1107% CI [-0.1459, -0.0821]` (`ua_BCE -0.1115%`, `AUC +0.00060`, `wins 225/268 = 84.0%`, `RET 104.4%`, `gap_4096p -0.1964%`)**!
   - **Final Campaign Verdict**: Every scientific and deployment verification gate on branch `exp/tiny-io-writeback` is **PASSED & CLOSED**. Under exact shipped Anki Rust `w8-pc + s8 + fp16-shift + pure FP32` deployment across all 732 unseen whole-history users (`42.73M` Instant labels), `+0 B` dual-stream Top-Down Self-Replace achieves **`-0.1132%` Instant LogLoss (`-0.1900%` at `gap >= 4096`, `82.7%` user win rate, `107.1%` retention, `+10.5%` single-thread CPU pair latency)**.
 
+---
+
+## EXP-011: Can We Completely Remove Top Layer `deck:1` (`w64-c1-d2p1u1` → 5-Layer `w64-c1-d1p1u1`) + Param-Matched Shared-Bottleneck Self-Replace? (Warm-Start Surgery Screen, 2026-11-30)
+
+- **Hypothesis & Motivation**: In 6-layer `sm130io` (`w64-c1-d2p1u1`, `185,057` params), `deck:1` (Step 5, `19,725` params, `cmix_stripped=True`, `~18.4k` MACs on every Query + Update row) sits after `user:0`. Removing `deck:1` yields strictly symmetric 5-layer `w64-c1-d1p1u1` (`card:0 → deck:0 → note:0 → preset:0 → user:0`, `165,332` params, ~11% faster Query/What-If rows, `-1` persisted deck layer). Reinvesting those `~19k` params into `SharedBottleneckMultiStreamWriter` (`scripts/exp011_five_layer_lab.py`, commit `dc553645`) writing `h_sup` (post-`user:0`) back into `card:0`, `deck:0`, and `note:0` yields:
+  - `d1_cdn_shared24`: `165,332 + 18,424 = 183,756` params (**`1,301` FEWER params than 6-layer `sm130io`!**)
+  - `d1_cd_shared36`: `165,332 + 19,772 = 185,104` params (**`+47` params, 0.025% param-matched!**)
+  - `d2_cn_shared32`: 6-layer + compressed `B=32` (`card:0 + note:0`, `185,057 + 17,648 = 202,705` params, `4.8×` smaller writer than `85,136` — `WB05` test!)
+- **Self-Check Suite (commit `dc553645`)**: All 5 warm-start arms (`d1_ctl`, `d1_cd_shared36`, `d1_cdn_shared24`, `d1_cdn_full128`, `d2_cn_shared32`) + scratch `Muon+AdamW` smoke passed `0.000e+00` zero-gate init parity, `0.000e+00` K=4 causality, FP32 online sequential parity (`5.3e-7 ~ 1.5e-5`), full writer gradients, and 163k-review VRAM check (`11.14–16.82 GiB`, `72–80k rev/s`).
+- **Pre-Training Zero-Shot `deck:1` Bypass Diagnostic** (40 `eval_464` users, `2,208,542` labels):
+  - Full 6L `sm130io`: `0.351740`; zero-shot bypass `deck:1` (`x_5 = x_4`): `0.353839` (**`+0.597%` surgery shock**, `||d1_delta|| / ||x4|| = 0.2262`). Confirms warm-start surgery faces a large initial distribution shock and motivates true from-scratch `EXP-012` alongside warm-start `EXP-011`.
+- **Arm 11a — `d1_ctl` (5-Layer Warm-Start Control, NO Writeback, `165,332` params, `screen_train` PhA 250u + PhB 2,000u, `lr_head=5e-4`, `lr_trunk=1.5e-4`, `123.4M` raw rev, `783.7 s` @ `157.5k rev/s`)**:
+  - **100% Unbroken `eval_464` (`27,867,663` labels)**: `rw_BCE = 0.276407`, `ua_BCE = 0.273536`, `rw_CE = 0.523419`, `ua_AUC = 0.84544`.
+  - **vs Frozen 6L `sm130io` (`0.275320`)**: **`rw_BCE = +0.3950% CI [+0.3415, +0.4579]`**, `ua_BCE = +0.3129%`, `rw_CE = +0.4747%`, `AUC = -0.00156`, `wins = 35/464 (7.5%)`.
+  - **vs Matched Unfrozen 6L `arm0_ctl` (`0.275279`)**: **`rw_BCE = +0.4099% CI [+0.3553, +0.4746]`**, `wins = 28/464 (6.0%)`.
+  - **Intervening-gap breakdown vs 6L `sm130io`**: `gap_1_15: +0.217%`, `gap_16_63: +0.302%`, `gap_64_511: +0.361%`, `gap_512_4095: +0.409%`, **`gap_4096p: +0.603%`**!
+  - **Key Insight**: Dropping `deck:1` from a pretrained 6-layer model leaves a huge **`+0.395%`** gap (heaviest at `gap_4096p: +0.603%`) even after 2,000u unfrozen fine-tuning (`lr_trunk=1.5e-4`) — either due to warm-start surgery plasticity loss OR genuine 6th-layer post-`user:0` depth/deck-read value on Query rows. Testing `d1_cdn_shared24` (running) and true from-scratch `EXP-012` (`d1_ctl` vs `d2_ctl` vs `d1_cdn_shared24`) will cleanly separate both!
+
+
 
