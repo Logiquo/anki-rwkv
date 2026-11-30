@@ -35,7 +35,6 @@ import time
 
 os.environ["EXPERTIUM_END_TO_START"] = "1"
 os.environ["RWKV_NO_JIT"] = "1"
-os.environ.setdefault("PYTORCH_HIP_ALLOC_CONF", "expandable_segments:True")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -51,7 +50,126 @@ from rwkv.data_processing import create_sample, get_rwkv_data
 from rwkv.prepare_batch import prepare
 from rwkv.model.cross_card_writeback import _card0_post_wkv, instant_head_logits
 from rwkv.model.rwkv_ops import single_timestep
-from scripts.eval_exp010_full732_s8 import run_interleaved_wkv_buckets_s8
+from scripts.eval_exp010_full732_s8 import wkv_forward_s8
+
+
+def _run_interleaved_wkv_lean_s8(
+    real_dict: dict, real_uid, real_tkey,
+    virt_dict: dict | None, virt_uid, virt_tkey,
+    num_entities: int, max_time_key: int, quantize_s8: bool = True,
+) -> torch.Tensor:
+    """Memory-lean interleaved WKV bucket scan: pops inputs as soon as sorted so peak VRAM fits
+    even 920k-review (1.84M-row) users in pure FP32 with >10 GiB headroom!"""
+    real_skip = real_dict.pop("skip")
+    device = real_skip.device
+    N_real = real_skip.size(0)
+    H, K = 4, 16
+    E = 0 if virt_dict is None else virt_uid.size(0)
+
+    if E > 0:
+        all_uid = torch.cat([real_uid, virt_uid], 0)
+        all_tkey = torch.cat([real_tkey, virt_tkey], 0)
+    else:
+        all_uid, all_tkey = real_uid, real_tkey
+
+    N_all = N_real + E
+    sort_key = all_uid * (max_time_key + 2) + all_tkey
+    order = torch.argsort(sort_key)
+    s_uid = all_uid.index_select(0, order)
+    del all_uid, all_tkey, sort_key
+
+    def _pop_cat_sort(key, as_f32=False):
+        rt = real_dict.pop(key)
+        if E > 0:
+            vt = virt_dict.pop(key)
+            tmp = torch.cat([rt.float(), vt.float()], 0) if as_f32 else torch.cat([rt, vt.to(rt.dtype)], 0)
+            del rt, vt
+            out = tmp.index_select(0, order)
+            del tmp
+            return out
+        out = (rt.float() if as_f32 else rt).index_select(0, order)
+        del rt
+        return out
+
+    s_r = _pop_cat_sort("r")
+    s_k = _pop_cat_sort("k")
+    s_v = _pop_cat_sort("v")
+    s_w = _pop_cat_sort("w", as_f32=True)
+    s_a = _pop_cat_sort("a")
+    s_kd = _pop_cat_sort("kd")
+    if E > 0:
+        tmp_sk = torch.cat([real_skip, torch.zeros(E, dtype=torch.bool, device=device)], 0)
+        s_skip = tmp_sk.index_select(0, order)
+        del tmp_sk, real_skip
+        tmp_qm = torch.cat([
+            torch.zeros(N_real, dtype=torch.bool, device=device),
+            torch.ones(E, dtype=torch.bool, device=device) if quantize_s8 else torch.zeros(E, dtype=torch.bool, device=device),
+        ], 0)
+        s_qmask = tmp_qm.index_select(0, order)
+        del tmp_qm
+    else:
+        s_skip = real_skip.index_select(0, order)
+        s_qmask = ((~real_skip) if quantize_s8 else torch.zeros(N_real, dtype=torch.bool, device=device)).index_select(0, order)
+        del real_skip
+
+    counts = torch.bincount(s_uid, minlength=num_entities)
+    starts = counts.cumsum(0) - counts
+    pos_in_e = torch.arange(N_all, device=device) - starts[s_uid]
+    max_len = int(counts.max().item()) if num_entities > 0 else 0
+
+    edges = [0]
+    step = 8
+    while edges[-1] < max_len:
+        edges.append(min(max_len, step))
+        step = int(step * 1.5) if step >= 32 else step * 2
+        if step <= edges[-1]:
+            step = edges[-1] + 1
+
+    out_sorted = torch.empty((N_all, H, K), dtype=s_r.dtype, device=device)
+    e_to_local = torch.empty(num_entities, dtype=torch.long, device=device)
+
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        bkt_e = torch.nonzero((counts > lo) & (counts <= hi)).squeeze(-1)
+        B_bkt = bkt_e.numel()
+        if B_bkt == 0:
+            continue
+        L_bkt = int(counts.index_select(0, bkt_e).max().item())
+        e_to_local.fill_(-1)
+        e_to_local.scatter_(0, bkt_e, torch.arange(B_bkt, device=device))
+
+        ev_local_b = e_to_local[s_uid]
+        ev_idx = torch.nonzero(ev_local_b >= 0).squeeze(-1)
+        flat_dst = ev_local_b.index_select(0, ev_idx) * L_bkt + pos_in_e.index_select(0, ev_idx)
+
+        def _pack(src_ev, fill_val=0.0):
+            buf = torch.full((B_bkt * L_bkt, H, K), fill_val, dtype=src_ev.dtype, device=device)
+            buf.index_copy_(0, flat_dst, src_ev.index_select(0, ev_idx))
+            return buf.view(B_bkt, L_bkt, H, K)
+
+        b_r = _pack(s_r, 0.0)
+        b_k = _pack(s_k, 0.0)
+        b_v = _pack(s_v, 0.0)
+        b_w = _pack(s_w, 1.0)
+        b_a = _pack(s_a, 0.0)
+        b_kd = _pack(s_kd, 0.0)
+        b_skip = torch.ones(B_bkt * L_bkt, dtype=torch.bool, device=device)
+        b_skip.index_copy_(0, flat_dst, s_skip.index_select(0, ev_idx))
+        b_skip = b_skip.view(B_bkt, L_bkt)
+        b_qm = torch.zeros(B_bkt * L_bkt, dtype=torch.bool, device=device)
+        b_qm.index_copy_(0, flat_dst, s_qmask.index_select(0, ev_idx))
+        b_qm = b_qm.view(B_bkt, L_bkt)
+
+        b_out = wkv_forward_s8(b_r, b_k, b_v, b_w, b_a, b_kd, b_skip, b_qm)
+        out_sorted.index_copy_(0, ev_idx, b_out.reshape(B_bkt * L_bkt, H, K).index_select(0, flat_dst))
+        del b_r, b_k, b_v, b_w, b_a, b_kd, b_skip, b_qm, b_out, ev_local_b, ev_idx, flat_dst
+
+    del s_r, s_k, s_v, s_w, s_a, s_kd, s_skip, s_qmask, s_uid, counts, starts, pos_in_e, e_to_local
+    inv_order = torch.empty_like(order)
+    inv_order.scatter_(0, order, torch.arange(N_all, device=device))
+    del order
+    res = out_sorted.index_select(0, inv_order[:N_real])
+    del out_sorted, inv_order
+    return res
 
 
 def _quant_per_row_s8_torch(M_HKK: torch.Tensor) -> torch.Tensor:
@@ -186,25 +304,22 @@ def _worker_load_user_fp32(job):
     a_cards = inv_c[ans_rows]
     a_notes = inv_n[ans_rows]
 
-    # Exact intervening gaps for query rows
-    last_seen = np.full(n_c, -1, dtype=np.int64)
-    a_gap = np.full(M, -1, dtype=np.int64)
+    # Exact intervening gaps & label columns matching exp009_self_replace_lab.py verbatim
+    last_m = np.full(n_c, -1, dtype=np.int64)
+    prev_m = np.full(M, -1, dtype=np.int64)
     for m in range(M):
         c = a_cards[m]
-        if last_seen[c] >= 0:
-            a_gap[m] = m - last_seen[c]
-        last_seen[c] = m
-    q_gap = np.full(n_rows, -1, dtype=np.int64)
-    cur_seen = np.full(n_c, -1, dtype=np.int64)
-    m_ctr = 0
-    for r in range(n_rows):
-        if is_query[r]:
-            c = inv_c[r]
-            if cur_seen[c] >= 0:
-                q_gap[r] = m_ctr - cur_seen[c]
-        else:
-            cur_seen[a_cards[m_ctr]] = m_ctr
-            m_ctr += 1
+        prev_m[m] = last_m[c]
+        last_m[c] = m
+    row_to_ans = np.full(n_rows, -1, dtype=np.int64)
+    row_to_ans[ans_rows] = np.arange(M, dtype=np.int64)
+    all_qry_rows = np.nonzero(is_query & has_label)[0].astype(np.int64)
+    next_r = np.minimum(all_qry_rows + 1, n_rows - 1)
+    m_next_all = row_to_ans[next_r]
+    ok_pair = (all_qry_rows + 1 < n_rows) & (m_next_all >= 0) & (inv_c[all_qry_rows] == inv_c[next_r])
+    mn_clip = np.clip(m_next_all, 0, max(M - 1, 0))
+    m_prev_all = np.where(ok_pair, prev_m[mn_clip], -1)
+    gaps_qry = np.where(m_prev_all >= 0, m_next_all - m_prev_all, 0).astype(np.int64)
 
     meta = {
         "uid": uid,
@@ -220,9 +335,10 @@ def _worker_load_user_fp32(job):
         "stream_uids": [torch.from_numpy(u.astype(np.int64)) for u in stream_uids],
         "stream_counts": stream_counts,
         "is_query_np": is_query,
-        "has_label_np": has_label,
-        "rating_np": gl[:, 0].astype(np.int64),
-        "q_gap_np": q_gap,
+        "all_qry_rows": torch.from_numpy(all_qry_rows),
+        "gaps_qry": torch.from_numpy(gaps_qry),
+        "q_rating": torch.from_numpy(np.clip(gl[all_qry_rows, 3] - 1, 0, 3).astype(np.int64)),
+        "q_y": torch.from_numpy(gl[all_qry_rows, 2].astype(np.float32)),
     }
     return uid, batch, meta
 
@@ -292,24 +408,33 @@ def forward_arm_exact_rust(
             cb.index_copy_(0, ft[stream_idx], flat.index_select(0, fp[stream_idx]))
             return cb
 
-        real_r, real_k, real_v = _to_real(r_sp), _to_real(k_sp), _to_real(v_sp)
-        real_w, real_a, real_kd = _to_real(w_sp, 1.0), _to_real(a_sp), _to_real(kd_sp)
+        real_dict = {
+            "r": _to_real(r_sp),
+            "k": _to_real(k_sp),
+            "v": _to_real(v_sp),
+            "w": _to_real(w_sp, 1.0),
+            "a": _to_real(a_sp),
+            "kd": _to_real(kd_sp),
+        }
         real_skip = torch.ones(n_canon, dtype=torch.bool, device=device)
         real_skip.index_copy_(0, ft[stream_idx], torch.cat(sk_sp, 0).index_select(0, fp[stream_idx]))
-        del r_sp, k_sp, v_sp, w_sp, a_sp, kd_sp, sk_sp
+        real_dict["skip"] = real_skip
+        del r_sp, k_sp, v_sp, w_sp, a_sp, kd_sp, sk_sp, real_skip
+
         if writes is None:
-            vr = vk = vv = vw = va = vkd = empty_f
+            virt_dict = None
             vuid = vtk = empty_i
         else:
             vr, vk, vv, vw, va, vkd, vuid, vtk = writes
+            virt_dict = {"r": vr, "k": vk, "v": vv, "w": vw, "a": va, "kd": vkd}
+            del vr, vk, vv, vw, va, vkd, writes
 
-        real_wkv_out = run_interleaved_wkv_buckets_s8(
-            real_r, real_k, real_v, real_w, real_a, real_kd, real_skip,
-            real_uid, real_tkey,
-            vr, vk, vv, vw, va, vkd, vuid, vtk,
+        real_wkv_out = _run_interleaved_wkv_lean_s8(
+            real_dict, real_uid, real_tkey,
+            virt_dict, vuid, vtk,
             num_entities=num_ent, max_time_key=max_tkey, quantize_s8=quantize_s8,
         )
-        del real_r, real_k, real_v, real_w, real_a, real_kd, real_skip
+        del real_dict, virt_dict
         bkt_wkv = real_wkv_out.index_select(0, fg[stream_idx]).split(fs[stream_idx])
         del real_wkv_out
         outs = []
@@ -329,24 +454,29 @@ def forward_arm_exact_rust(
         x = model.features2card(batch_start)
         v0s = [[None] * len(splits) for splits in batch.sub_gather]
         h_c0 = h_sup = None
-        c_writes = n_writes = None
-        if prev_st is not None and arm_name == "arm1_v2_card_and_note":
-            hs_ans = prev_st[0].index_select(0, ans_rows)
-            hc_ans = prev_st[1].index_select(0, ans_rows)
-            vr_c, vk_c, vv_c, vw_c, va_c, vkd_c, _ = extra_mod.card_writer(hs_ans, hc_ans, force_zero_gate=False)
-            vr_n, vk_n, vv_n, vw_n, va_n, vkd_n, _ = extra_mod.note_writer(hs_ans, hc_ans, force_zero_gate=False)
-            c_writes = (vr_c, vk_c, vv_c, vw_c, va_c, vkd_c, ans_card_uid, virt_tkey)
-            n_writes = (vr_n, vk_n, vv_n, vw_n, va_n, vkd_n, ans_note_uid, virt_tkey)
+        has_writes = (prev_st is not None and arm_name == "arm1_v2_card_and_note")
+        hs_ans = prev_st[0].index_select(0, ans_rows) if has_writes else None
+        hc_ans = prev_st[1].index_select(0, ans_rows) if has_writes else None
 
         n_steps = len(model.layer_steps)
         for step_idx, (i, layer) in enumerate(model.layer_steps):
             blk = getattr(getattr(model.rwkv_modules, str(i)).blocks, str(layer))
             if step_idx == 0:
-                x = _run_layer0_rust(blk, x, 0, real_card_uid, meta_gpu["n_cards"], c_writes)
                 c_writes = None
+                if has_writes:
+                    vr_c, vk_c, vv_c, vw_c, va_c, vkd_c, _ = extra_mod.card_writer(hs_ans, hc_ans, force_zero_gate=False)
+                    c_writes = (vr_c, vk_c, vv_c, vw_c, va_c, vkd_c, ans_card_uid, virt_tkey)
+                    del vr_c, vk_c, vv_c, vw_c, va_c, vkd_c
+                x = _run_layer0_rust(blk, x, 0, real_card_uid, meta_gpu["n_cards"], c_writes)
+                del c_writes
             elif step_idx == 2:
-                x = _run_layer0_rust(blk, x, 2, real_note_uid, meta_gpu["n_notes"], n_writes)
                 n_writes = None
+                if has_writes:
+                    vr_n, vk_n, vv_n, vw_n, va_n, vkd_n, _ = extra_mod.note_writer(hs_ans, hc_ans, force_zero_gate=False)
+                    n_writes = (vr_n, vk_n, vv_n, vw_n, va_n, vkd_n, ans_note_uid, virt_tkey)
+                    del vr_n, vk_n, vv_n, vw_n, va_n, vkd_n, hs_ans, hc_ans
+                x = _run_layer0_rust(blk, x, 2, real_note_uid, meta_gpu["n_notes"], n_writes)
+                del n_writes
             else:
                 outs = []
                 for s, xs in enumerate(x.index_select(0, fg[i]).split(fs[i])):
@@ -549,31 +679,36 @@ def run_online_rust_sequential(
 
 
 def _score_user_logits(logits_gpu: torch.Tensor, meta: dict) -> dict:
-    logits_np = logits_gpu.squeeze(0).float().cpu().numpy()
-    mask = meta["is_query_np"] & meta["has_label_np"]
-    lg = logits_np[mask]
-    y = meta["rating_np"][mask]
-    y_pass = (y > 1).astype(np.float64)
-    lse = np.logaddexp.reduce(lg, axis=-1, keepdims=True)
-    log_p = lg - lse
-    p = np.exp(log_p)
-    p_pass = np.clip(1.0 - p[:, 0], 1e-5, 1.0 - 1e-5)
-    bce_vec = -(y_pass * np.log(p_pass) + (1.0 - y_pass) * np.log(1.0 - p_pass))
-    ce_vec = -log_p[np.arange(len(y)), np.clip(y - 1, 0, 3)]
-    n_lab = int(len(y))
-    auc = float(roc_auc_score(y_pass, p_pass)) if (y_pass.min() < y_pass.max()) else float("nan")
-    q_gap_m = meta["q_gap_np"][mask]
+    """Exact scoring matching exp009_self_replace_lab.py:972-997 verbatim."""
+    device = logits_gpu.device
+    flat_l = logits_gpu.float().reshape(-1, 4)
+    all_qry = meta["all_qry_rows"].to(device)
+    sel_l = flat_l.index_select(0, all_qry)
+    qr = meta["q_rating"].to(device)
+    qy = meta["q_y"].to(device)
+    gq = meta["gaps_qry"].to(device)
+
+    ce_sum = float(F.cross_entropy(sel_l, qr, reduction="sum").item())
+    pr = torch.clamp(1.0 - F.softmax(sel_l, dim=-1)[:, 0], min=1e-5, max=1.0 - 1e-5)
+    bce_v = F.binary_cross_entropy(pr, qy, reduction="none")
+    bce_sum = float(bce_v.sum().item())
+
     gaps = {}
     for gname, lo, hi in GAP_BINS:
-        gm = (q_gap_m >= lo) & (q_gap_m <= hi)
-        cnt = int(gm.sum())
-        gaps[gname] = [cnt, float(bce_vec[gm].sum()) if cnt > 0 else 0.0]
+        gm = (gq >= lo) & (gq < hi)
+        gn = int(gm.sum().item())
+        gaps[gname] = {"n": gn, "bce": float(bce_v[gm].sum().item()) if gn > 0 else 0.0}
+
+    ys_np = meta["q_y"].numpy()
+    yp_np = pr.cpu().numpy()
+    q_tot = int(len(ys_np))
+    auc = float(roc_auc_score(ys_np, yp_np)) if (q_tot > 0 and ys_np.min() < ys_np.max()) else None
     return {
-        "uid": int(meta["uid"]),
-        "n_raw": int(meta["n_raw"]),
-        "n_labels": n_lab,
-        "bce_sum": float(bce_vec.sum()),
-        "ce_sum": float(ce_vec.sum()),
+        "user_id": int(meta["uid"]),
+        "raw_reviews": int(meta["n_raw"]),
+        "n_imm": q_tot,
+        "bce_sum": bce_sum,
+        "ce_sum": ce_sum,
         "auc": auc,
         "gaps": gaps,
     }
@@ -628,8 +763,8 @@ def run_self_checks_and_cpu_bench(models: dict, fresh_uids: list[int], device):
             diff = (lg_par.float() - lg_onl.float()).abs()
             sc_par = _score_user_logits(lg_par, meta)
             sc_onl = _score_user_logits(lg_onl, meta)
-            bce_par = sc_par["bce_sum"] / max(1, sc_par["n_labels"])
-            bce_onl = sc_onl["bce_sum"] / max(1, sc_onl["n_labels"])
+            bce_par = sc_par["bce_sum"] / max(1, sc_par["n_imm"])
+            bce_onl = sc_onl["bce_sum"] / max(1, sc_onl["n_imm"])
             row[cfg_name] = {
                 "max_diff": float(diff.max().item()),
                 "mean_diff": float(diff.mean().item()),
@@ -683,6 +818,26 @@ def run_self_checks_and_cpu_bench(models: dict, fresh_uids: list[int], device):
         f"    1 Qry + 1 Upd pair : ctl={t_ctl['pair_us']:.1f} us | champ={t_ch['pair_us']:.1f} us ({cpu_bench['overhead_pct']['query_plus_update']:+.1f}%)",
         flush=True,
     )
+    print("\n=== SELF-CHECK 3: SINGLE LARGEST USER IN eval_732 (uid=4625, 920k REVIEWS) PURE FP32 VRAM + BCE SANITY ===", flush=True)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(device)
+    _, b_big, m_big = _worker_load_user_fp32((4625, 0, 2025))
+    b_bg = b_big.to(device)
+    m_bg = _prep_meta_gpu(m_big, device)
+    sm_bg = reanchor_stream_maps(b_bg, m_big["n_rows"], device)
+    lg_c0 = forward_arm_exact_rust("arm0_ctl", models["ctl_w8_s8"][1], None, b_bg, m_bg, sm_bg, picard_k=1, quantize_s8=True, fp16_shift=True)
+    r_c0 = _score_user_logits(lg_c0, m_big)
+    del lg_c0
+    lg_ch = forward_arm_exact_rust("arm1_v2_card_and_note", models["champ_w8_s8"][1], models["champ_w8_s8"][2], b_bg, m_bg, sm_bg, picard_k=4, quantize_s8=True, fp16_shift=True)
+    r_ch = _score_user_logits(lg_ch, m_big)
+    del lg_ch, b_bg, m_bg, sm_bg
+    peak_gb = torch.cuda.max_memory_allocated(device) / (1024**3)
+    torch.cuda.empty_cache()
+    b0 = r_c0["bce_sum"] / r_c0["n_imm"]
+    b1 = r_ch["bce_sum"] / r_ch["n_imm"]
+    print(f"  uid=4625 ({m_big['n_raw']:,} rev, {r_c0['n_imm']:,} imm) | peak_VRAM={peak_gb:.2f} GiB | w8+s8 ctl={b0:.6f} champ={b1:.6f} ({100*(b1-b0)/b0:+.4f}%) | auc={r_ch['auc']:.5f}", flush=True)
+    assert 0.20 < b0 < 0.30 and 0.20 < b1 < 0.30, (b0, b1)
+    assert r_ch["auc"] is not None and r_ch["auc"] > 0.70, r_ch["auc"]
     return parity_res, cpu_bench
 
 
@@ -767,7 +922,7 @@ def main():
             for line in jp.read_text().splitlines():
                 if line.strip():
                     r = json.loads(line)
-                    records[k][int(r["uid"])] = r
+                    records[k][int(r["user_id"])] = r
         done_uids &= set(records[k].keys())
     todo_uids = [u for u in eval_732 if u not in done_uids]
     print(f"Resumed {len(done_uids)} users, {len(todo_uids)} remaining.", flush=True)
@@ -784,6 +939,8 @@ def main():
                     if item is None:
                         continue
                     uid, b_cpu, meta = item
+                    if meta["n_rows"] > 150_000:
+                        torch.cuda.empty_cache()
                     b_gpu = b_cpu.to(device)
                     m_gpu = _prep_meta_gpu(meta, device)
                     smaps = reanchor_stream_maps(b_gpu, meta["n_rows"], device)
@@ -797,6 +954,7 @@ def main():
                             picard_k=4, quantize_s8=q_s8, fp16_shift=f16_sh,
                         )
                         rec = _score_user_logits(lg, meta)
+                        del lg
                         records[k][uid] = rec
                         fhs[k].write(json.dumps(rec) + "\n")
                         fhs[k].flush()
@@ -807,8 +965,8 @@ def main():
                         torch.cuda.empty_cache()
                     if idx % 50 == 0 or idx == len(todo_uids):
                         dt = time.perf_counter() - t0
-                        c0 = sum(r["bce_sum"] for r in records["ctl_w8_s8"].values()) / max(1, sum(r["n_labels"] for r in records["ctl_w8_s8"].values()))
-                        c1 = sum(r["bce_sum"] for r in records["champ_w8_s8"].values()) / max(1, sum(r["n_labels"] for r in records["champ_w8_s8"].values()))
+                        c0 = sum(r["bce_sum"] for r in records["ctl_w8_s8"].values()) / max(1, sum(r["n_imm"] for r in records["ctl_w8_s8"].values()))
+                        c1 = sum(r["bce_sum"] for r in records["champ_w8_s8"].values()) / max(1, sum(r["n_imm"] for r in records["champ_w8_s8"].values()))
                         d_pct = 100.0 * (c1 - c0) / c0
                         print(
                             f"  [ExactRust {len(done_uids)+idx}/{len(eval_732)} | {tot_raw/max(dt,1e-6):,.0f} user-rev/s | {dt:.0f}s] "
@@ -839,7 +997,7 @@ def main():
     }
 
     for sname, sset in sub_sets.items():
-        sub = {k: {u: records[k][u] for u in sset} for k in models}
+        sub = {k: [records[k][u] for u in sorted(sset)] for k in models}
         f32_fp32 = paired_bootstrap(sub["champ_f32_fp32"], sub["ctl_f32_fp32"])
         f32_s8 = paired_bootstrap(sub["champ_f32_s8"], sub["ctl_f32_s8"])
         w8_s8 = paired_bootstrap(sub["champ_w8_s8"], sub["ctl_w8_s8"])

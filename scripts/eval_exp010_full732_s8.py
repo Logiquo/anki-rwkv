@@ -152,39 +152,44 @@ def run_interleaved_wkv_buckets_s8(
     E = virt_r.size(0)
 
     if E > 0:
-        all_r = torch.cat([real_r, virt_r.to(dtype)], 0)
-        all_k = torch.cat([real_k, virt_k.to(dtype)], 0)
-        all_v = torch.cat([real_v, virt_v.to(dtype)], 0)
-        all_w = torch.cat([real_w.float(), virt_w.float()], 0)
-        all_a = torch.cat([real_a, virt_a.to(dtype)], 0)
-        all_kd = torch.cat([real_kd, virt_kd.to(dtype)], 0)
-        all_skip = torch.cat([real_skip, torch.zeros(E, dtype=torch.bool, device=device)], 0)
-        all_qmask = torch.cat([
-            torch.zeros(N_real, dtype=torch.bool, device=device),
-            torch.ones(E, dtype=torch.bool, device=device) if quantize_s8 else torch.zeros(E, dtype=torch.bool, device=device),
-        ], 0)
         all_uid = torch.cat([real_uid, virt_uid], 0)
         all_tkey = torch.cat([real_tkey, virt_tkey], 0)
     else:
-        all_r, all_k, all_v, all_w, all_a, all_kd = real_r, real_k, real_v, real_w.float(), real_a, real_kd
-        all_skip = real_skip
-        all_qmask = (~real_skip) if quantize_s8 else torch.zeros(N_real, dtype=torch.bool, device=device)
         all_uid, all_tkey = real_uid, real_tkey
 
     N_all = N_real + E
     sort_key = all_uid * (max_time_key + 2) + all_tkey
     order = torch.argsort(sort_key)
-
     s_uid = all_uid.index_select(0, order)
-    s_r = all_r.index_select(0, order)
-    s_k = all_k.index_select(0, order)
-    s_v = all_v.index_select(0, order)
-    s_w = all_w.index_select(0, order)
-    s_a = all_a.index_select(0, order)
-    s_kd = all_kd.index_select(0, order)
-    s_skip = all_skip.index_select(0, order)
-    s_qmask = all_qmask.index_select(0, order)
-    del all_r, all_k, all_v, all_w, all_a, all_kd, all_skip, all_qmask, all_uid, all_tkey, sort_key
+    del all_uid, all_tkey, sort_key
+
+    def _cat_sort(rt, vt, as_f32=False):
+        if E > 0:
+            tmp = torch.cat([rt.float(), vt.float()], 0) if as_f32 else torch.cat([rt, vt.to(dtype)], 0)
+            out = tmp.index_select(0, order)
+            del tmp
+            return out
+        return (rt.float() if as_f32 else rt).index_select(0, order)
+
+    s_r = _cat_sort(real_r, virt_r)
+    s_k = _cat_sort(real_k, virt_k)
+    s_v = _cat_sort(real_v, virt_v)
+    s_w = _cat_sort(real_w, virt_w, as_f32=True)
+    s_a = _cat_sort(real_a, virt_a)
+    s_kd = _cat_sort(real_kd, virt_kd)
+    if E > 0:
+        tmp_sk = torch.cat([real_skip, torch.zeros(E, dtype=torch.bool, device=device)], 0)
+        s_skip = tmp_sk.index_select(0, order)
+        del tmp_sk
+        tmp_qm = torch.cat([
+            torch.zeros(N_real, dtype=torch.bool, device=device),
+            torch.ones(E, dtype=torch.bool, device=device) if quantize_s8 else torch.zeros(E, dtype=torch.bool, device=device),
+        ], 0)
+        s_qmask = tmp_qm.index_select(0, order)
+        del tmp_qm
+    else:
+        s_skip = real_skip.index_select(0, order)
+        s_qmask = ((~real_skip) if quantize_s8 else torch.zeros(N_real, dtype=torch.bool, device=device)).index_select(0, order)
 
     counts = torch.bincount(s_uid, minlength=num_entities)
     starts = counts.cumsum(0) - counts
