@@ -513,3 +513,18 @@
   - **On `eval_732` (732 unseen users)**: `rw_BCE = 0.280495`, **vs Frozen Base: `-0.0254% CI [-0.0352, -0.0164]`**, `ua_BCE = -0.0468%`, `rw_CE = -0.0191%`, `AUC = +0.00014`, `wins = 541/732 (73.9%)`.
     - Gaps vs Frozen Base: `gap_1_15: -0.105%`, `gap_16_63: -0.027%`, `gap_64_511: -0.019%`, `gap_512_4095: -0.014%`, **`gap_4096p: +0.009%`** (stock bottom-up trunk STILL regresses at `gap >= 4096` even after 5,000u unfrozen training!).
   - **On `eval_464` (464 unseen users)**: `rw_BCE = 0.275245`, **vs Frozen Base: `-0.0273% CI [-0.0424, -0.0157]`**, `ua_BCE = -0.0479%`, `rw_CE = -0.0196%`, `AUC = +0.00014`, `wins = 356/464 (76.7%)`, **`gap_4096p: +0.009%`**.
+- **`arm1_v2_card_and_note` (5,000u `+0 B/card + 0 B/note` Dual-Stream Champion, strictly matched `gate_train` 5,000u + `lr_trunk=1.4e-4 → 0`, commit `c592af47` + bit-exact bounded-scratch Triton `wkv_backward` commit `4f039436`)**:
+  - Train: `74.4k rev/s`, 2,750 steps (zero OOMs after fixing `triton_wkv.py` `wkv_backward` bounded-scratch `<=256 MiB` B-chunking, bit-exact `0.0e+00`!), `a_card` climbed `0.0222 → 0.0451`, `a_note` climbed `0.0099 → 0.0185`.
+  - **ALL 732 Unseen `eval_732` Users (`42,731,403` Instant labels, 100% Unbroken)**:
+    - `main_k3`: `rw_BCE = 0.280196` (`-0.1321%` vs frozen base, `wins = 644/732 = 88.0%`; **`-0.1067% CI [-0.1242, -0.0914]`** vs 5k CTL, `wins = 608/732 = 83.1%`).
+    - **`k4`** (`0.280194`, converged within `0.000002` of `k3`!):
+      - **vs Frozen `sm130io`**: **`rw_BCE = -0.1324% CI [-0.1516, -0.1145]`**, **`ua_BCE = -0.1438%`**, **`rw_CE = -0.1196%`**, **`AUC = +0.00061`**, **`wins = 641/732 (87.6%)`**.
+      - **vs Matched 5,000u Unfrozen `arm0_ctl`**: **`rw_BCE = -0.1070% CI [-0.1245, -0.0917]`**, **`ua_BCE = -0.0970%`**, **`rw_CE = -0.1006%`**, **`AUC = +0.00047`**, **`wins = 602/732 (82.2%)`**.
+      - Long-gap flushing curve vs 5k CTL: `gap_1_15: -0.0234%`, `gap_16_63: -0.0518%`, `gap_64_511: -0.0939%`, **`gap_512_4095: -0.1331%`**, **`gap_4096p: -0.1853%`**!
+  - **COMPLETELY FRESH 268 Unseen Users (`eval_732 \ eval_464`, `14,863,740` Instant labels, NEVER touched in `EXP-000..009`)**:
+    - **`k4` vs Frozen `sm130io`**: **`rw_BCE = -0.1288% CI [-0.1656, -0.0992]`**, **`ua_BCE = -0.1508%`**, `rw_CE = -0.1196%`, **`AUC = +0.00073`**, `wins = 232/268 (86.6%)`.
+    - **`k4` vs Matched 5,000u Unfrozen `arm0_ctl`**: **`rw_BCE = -0.1066% CI [-0.1416, -0.0784]`**, **`ua_BCE = -0.1060%`**, **`rw_CE = -0.1014%`**, **`AUC = +0.00059`**, **`wins = 221/268 (82.5%)`**, **`gap_4096p = -0.1892%`**!
+  - **`eval_464` (`27,867,663` Instant labels, 100% Unbroken)**:
+    - `k1` (0 writes): `rw_BCE = 0.275300` (`+0.0200%` WORSE than 5k CTL, `wins = 33.6%`) — gross top-down self-replace effect (`k1 → k4`) = **`-0.1272%`**!
+    - **`k4`**: `rw_BCE = 0.274949`, **vs Frozen `sm130io`: `-0.1345% CI [-0.1565, -0.1121]`** (`wins = 409/464 = 88.1%`); **vs 5k CTL: `-0.1072% CI [-0.1256, -0.0905]`** (`ua_BCE -0.0919%`, `rw_CE -0.1001%`, `AUC +0.00040`, `wins = 381/464 = 82.1%`, **`gap_4096p = -0.1832%`**).
+  - **Scaling Law**: Going from `2,000u` (`lr_trunk=7e-5`) to `5,000u` (`lr_trunk=1.4e-4`) nearly **DOUBLED** the net gain over strictly matched unfrozen control: **`-0.0550% → -0.1070%` (`1.95×` from `2.5×` users!)**, with **ZERO overfitting** (`eval_464 -0.1072%` == `fresh_268 -0.1066%` == `eval_732 -0.1070%`!), still at **`+0 B/card + 0 B/note`**!
