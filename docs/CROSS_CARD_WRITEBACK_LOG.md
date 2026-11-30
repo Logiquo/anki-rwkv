@@ -359,3 +359,12 @@
   - **vs Frozen Base**: `rw_BCE = -0.0148% CI [-0.0231, -0.0043]`, `ua_BCE = -0.0288%`, `rw_CE = -0.0111%`, `AUC = +0.00008`, `wins = 322/464 (69.4%)`.
   - Gaps vs Frozen Base: `gap_1_15: -0.070%`, `gap_16_63: -0.020%`, `gap_64_511: -0.004%`, `gap_512_4095: -0.005%`, `gap_4096p: +0.002%`.
   - Gate check PASSED: unfrozen recipe causes zero trunk damage (improves slightly on unbroken histories), and confirms flat/zero long-gap gain without top-down card memory!
+- **`arm2_snapshot_16b` (seed 2025, `+16 B/card` int8 `+1.5%` state, 100% acyclic 1-pass deployable top-down snapshot before `deck:1`)**:
+  - Train: `155.0k rev/s` (99.2% of baseline speed!); Eval: `129.1k rev/s` (100% of baseline speed!).
+  - **FP32 `main` vs Frozen Base**: `rw_BCE = -0.0222% CI [-0.0310, -0.0113]`, `ua_BCE = -0.0354%`, `rw_CE = -0.0198%`, `AUC = +0.00012`, `wins = 344/464 (74.1%)`.
+  - **FP32 `main` vs Unfrozen `arm0_ctl`**: **`rw_BCE = -0.0075% CI [-0.0096, -0.0055]`**, `ua_BCE = -0.0066%`, `rw_CE = -0.0086%`, **`AUC = +0.00005`**, `wins = 304/464 (65.5%)`.
+    - Monotonic flushing curve vs `arm0_ctl`: `gap_1_15: -0.002%`, `gap_16_63: -0.002%`, `gap_64_511: -0.006%`, **`gap_512_4095: -0.011%`**, **`gap_4096p: -0.012%`** (grows monotonically all the way to 4,096+ intervening reviews with ZERO decay!).
+  - **INT8 `s8quant` (`round(z*127)/127`, EXACTLY +16 B/card!)**:
+    - **vs Frozen Base**: **`rw_BCE = -0.0223% CI [-0.0311, -0.0114]`**, `ua_BCE = -0.0355%`, `rw_CE = -0.0198%`, **`AUC = +0.00013`**, `wins = 346/464 (74.6%)`.
+    - **vs Unfrozen `arm0_ctl`**: **`rw_BCE = -0.0075% CI [-0.0096, -0.0056]`**, `ua_BCE = -0.0067%`, `rw_CE = -0.0087%`, **`AUC = +0.00005`**, `wins = 301/464 (64.9%)`.
+    - **ZERO quantization loss** (`0.0000%` difference from FP32!).
