@@ -405,18 +405,17 @@ def forward_arm_logits(
         num_cards = meta["n_cards"]
         max_tkey = 2 * n_canon
 
-        def _one_pass(h_sup_prev: torch.Tensor | None):
+        def _one_pass(h_sup_prev: torch.Tensor | None, need_final: bool = True):
             card0_block = getattr(getattr(model.rwkv_modules, "0").blocks, "0")
             tm0 = card0_block.time_mixer
             H, K_dim = tm0.H, tm0.K
 
             if h_sup_prev is None:
-                # Pass 0: standard 6-layer run up to step 4 (user:0) with zero self-writes
+                # Pass 0: standard 6-layer run with zero self-writes (skip deck:1 if not final pass)
                 x = x0
                 v0s = [[None] * len(splits) for splits in batch.sub_gather]
+                h_sup_cur = None
                 for step_idx, (i, layer) in enumerate(model.layer_steps):
-                    if step_idx == len(model.layer_steps) - 1:
-                        return x, None, 0.0
                     block = getattr(getattr(model.rwkv_modules, str(i)).blocks, str(layer))
                     inputs = x.index_select(0, fg[i]).split(fs[i])
                     outputs = []
@@ -432,7 +431,11 @@ def forward_arm_logits(
                         outputs.append(x_out.reshape(-1, D))
                     flat = torch.cat(outputs)
                     x = x.index_copy(0, ft[i], flat.index_select(0, fp[i]))
-                return x, None, 0.0
+                    if step_idx == len(model.layer_steps) - 2:
+                        h_sup_cur = x
+                        if not need_final:
+                            return h_sup_cur, None, 0.0
+                return h_sup_cur, x, 0.0
 
             # Interleaved card:0 pass with self-replace writes from h_sup_prev[ans_rows]
             h_ans_prev = h_sup_prev.index_select(0, ans_rows)
@@ -512,15 +515,19 @@ def forward_arm_logits(
                 x = x.index_copy(0, ft[i], flat.index_select(0, fp[i]))
                 if step_idx == len(model.layer_steps) - 2:
                     h_sup_cur = x
+                    if not need_final:
+                        return h_sup_cur, None, float(a_mean.item())
             return h_sup_cur, x, float(a_mean.item())
 
         h_sup_k = None
-        for p_idx in range(max(1, picard_k)):
-            if p_idx < picard_k - 1:
+        K_iter = max(1, picard_k)
+        for p_idx in range(K_iter):
+            is_last = (p_idx == K_iter - 1)
+            if not is_last:
                 with torch.no_grad():
-                    h_sup_k, _, _ = _one_pass(h_sup_k)
+                    h_sup_k, _, _ = _one_pass(h_sup_k, need_final=False)
             else:
-                _, x_final, a_m = _one_pass(h_sup_k)
+                _, x_final, a_m = _one_pass(h_sup_k, need_final=True)
         logits = instant_head_logits(model, x_final.view(batch.num_data, -1, D))
         return logits, {"a_eff_mean": a_m}
 
@@ -695,6 +702,12 @@ def run_self_checks(ckpt_path: Path):
         diff = (l_arm.float() - l_base.float()).abs().max().item()
         print(f"  [Init Parity] {arm_name:22s}: max_logit_diff = {diff:.3e}")
         assert diff < 1e-5, f"Init parity failed for {arm_name}: {diff}"
+        if arm_name == "arm1_self_replace_0b":
+            with torch.no_grad():
+                l_k1, _ = forward_arm_logits(arm_name, model, extra, b, md, picard_k=1)
+            diff_k1 = (l_k1.float() - l_base.float()).abs().max().item()
+            print(f"  [Init Parity] arm1_self_replace_0b(k1): max_logit_diff = {diff_k1:.3e}")
+            assert diff_k1 < 1e-5, f"Init parity k1 failed: {diff_k1}"
 
         # Causality check for arm2_snapshot_16b: perturb last 100 rows -> rows before must have 0.00e+00 diff!
         if arm_name == "arm2_snapshot_16b":
@@ -750,6 +763,7 @@ def main():
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--seed", type=int, default=2025)
     ap.add_argument("--log-every", type=int, default=200)
+    ap.add_argument("--eval-only-ckpt", default="")
     args = ap.parse_args()
 
     if args.arm == "self_check":
@@ -764,159 +778,169 @@ def main():
 
     master, model, extra_mod, new_trunk_names = build_arm_models(args.arm, Path(args.ckpt), device="cuda")
 
-    # Separate master parameters into 3 clean groups: new_params, head_params, trunk_params
-    head_prefixes = ("prehead_norm.", "head_p.", "p_linear.")
-    new_params, head_params, trunk_params = [], [], []
-    for n, p in master.named_parameters():
-        if n in new_trunk_names:
-            new_params.append(p)
-        elif n.startswith(head_prefixes):
-            head_params.append(p)
-        else:
-            trunk_params.append(p)
-    if extra_mod is not None:
-        new_params.extend(list(extra_mod.parameters()))
-
-    param_groups = [
-        {"name": "new", "params": new_params, "lr": args.lr_new, "weight_decay": 1e-4},
-        {"name": "head", "params": head_params, "lr": args.lr_head, "weight_decay": 1e-4},
-        {"name": "trunk", "params": trunk_params, "lr": 0.0, "weight_decay": 1e-4},
-    ]
-    # Filter empty group (e.g. arm0_ctl has no new_params)
-    param_groups = [g for g in param_groups if len(g["params"]) > 0]
-    opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.99), eps=1e-8)
-
-    # Build deterministic user order for Phase A (subset) + Phase B (full 2,000 screen_train)
-    rng_py = random.Random(args.seed)
-    all_train = list(pools["screen_train"])
-    rng_py.shuffle(all_train)
-    phase_a_list = all_train[: args.phase_a_users]
-    phase_b_list = list(all_train[: args.phase_b_users])
-    rng_py.shuffle(phase_b_list)
-    total_users = len(phase_a_list) + len(phase_b_list)
-    steps_a = max(1, (len(phase_a_list) + args.accum_users - 1) // args.accum_users)
-    steps_b = max(1, (len(phase_b_list) + args.accum_users - 1) // args.accum_users)
-
-    print(
-        f"[EXP-008 {args.arm} | seed={args.seed}] Phase A: {len(phase_a_list)}u ({steps_a} steps, trunk FROZEN) | "
-        f"Phase B: {len(phase_b_list)}u ({steps_b} steps, trunk UNFROZEN lr={args.lr_trunk:.1e}->0) | "
-        f"max_rev={args.max_train_reviews:,} accum={args.accum_users}",
-        flush=True,
-    )
-
-    def _set_phase_requires_grad(trunk_on: bool):
-        for p in trunk_params:
-            p.requires_grad_(trunk_on)
-        for n, p in model.named_parameters():
-            if (n not in new_trunk_names) and (not n.startswith(head_prefixes)):
-                p.requires_grad_(trunk_on)
+    if args.eval_only_ckpt:
+        saved = torch.load(args.eval_only_ckpt, map_location="cuda", weights_only=False)
+        master.load_state_dict(saved["master"], strict=True)
+        model.copy_downcast_(master, dtype=torch.bfloat16)
+        if extra_mod is not None and saved.get("extra_mod") is not None:
+            extra_mod.load_state_dict(saved["extra_mod"], strict=True)
+        train_secs = 0.0
+        tot_raw = 0
+        print(f"[EXP-008 EVAL-ONLY] Loaded {args.eval_only_ckpt} for arm={args.arm}", flush=True)
+    else:
+        # Separate master parameters into 3 clean groups: new_params, head_params, trunk_params
+        head_prefixes = ("prehead_norm.", "head_p.", "p_linear.")
+        new_params, head_params, trunk_params = [], [], []
+        for n, p in master.named_parameters():
+            if n in new_trunk_names:
+                new_params.append(p)
+            elif n.startswith(head_prefixes):
+                head_params.append(p)
             else:
-                p.requires_grad_(True)
-
-    def _lr_schedule(step_i: int, in_phase_b: bool, step_in_phase: int):
-        if not in_phase_b:
-            warm = min(1.0, (step_in_phase + 1) / max(1, int(0.1 * steps_a)))
-            prog = step_in_phase / max(1, steps_a)
-            cos = 0.5 + 0.5 * 0.5 * (1.0 + math.cos(math.pi * prog))
-            return args.lr_new * warm * cos, args.lr_head * warm * cos, 0.0
-        warm_b = min(1.0, (step_in_phase + 1) / max(1, min(50, int(0.08 * steps_b))))
-        prog_b = step_in_phase / max(1, steps_b)
-        cos_b = 0.5 * (1.0 + math.cos(math.pi * min(prog_b, 1.0)))
-        return args.lr_new * 0.5 * cos_b, args.lr_head * 0.75 * cos_b, args.lr_trunk * warm_b * cos_b
-
-    ctx = mp.get_context("spawn")
-    t0 = time.perf_counter()
-    tot_raw = 0
-    tot_u = 0
-    tot_steps = 0
-
-    for phase_name, u_list, is_b in (("A", phase_a_list, False), ("B", phase_b_list, True)):
-        if not u_list:
-            continue
-        _set_phase_requires_grad(trunk_on=is_b)
-        model.train()
+                trunk_params.append(p)
         if extra_mod is not None:
-            extra_mod.train()
-        opt.zero_grad(set_to_none=True)
-        model.zero_grad(set_to_none=True)
+            new_params.extend(list(extra_mod.parameters()))
 
-        acc_cnt = 0
-        step_in_phase = 0
-        ce_sum_log = 0.0
-        ce_cnt_log = 0
-        last_diag = {}
-        jobs = [(u, args.max_train_reviews, args.seed + (10000 if is_b else 0)) for u in u_list]
+        param_groups = [
+            {"name": "new", "params": new_params, "lr": args.lr_new, "weight_decay": 1e-4},
+            {"name": "head", "params": head_params, "lr": args.lr_head, "weight_decay": 1e-4},
+            {"name": "trunk", "params": trunk_params, "lr": 0.0, "weight_decay": 1e-4},
+        ]
+        # Filter empty group (e.g. arm0_ctl has no new_params)
+        param_groups = [g for g in param_groups if len(g["params"]) > 0]
+        opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.99), eps=1e-8)
 
-        with ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
-            for item in prefetch_map(pool, _worker_load_user, jobs, depth=args.workers):
-                if item is None:
-                    continue
-                batch_cpu, md = item
-                batch = batch_cpu.to("cuda")
-                del batch_cpu
+        # Build deterministic user order for Phase A (subset) + Phase B (full 2,000 screen_train)
+        rng_py = random.Random(args.seed)
+        all_train = list(pools["screen_train"])
+        rng_py.shuffle(all_train)
+        phase_a_list = all_train[: args.phase_a_users]
+        phase_b_list = list(all_train[: args.phase_b_users])
+        rng_py.shuffle(phase_b_list)
+        total_users = len(phase_a_list) + len(phase_b_list)
+        steps_a = max(1, (len(phase_a_list) + args.accum_users - 1) // args.accum_users)
+        steps_b = max(1, (len(phase_b_list) + args.accum_users - 1) // args.accum_users)
 
-                logits, diag = forward_arm_logits(args.arm, model, extra_mod, batch, md, picard_k=args.picard_k)
-                ce, _, n_imm = compute_instant_losses(logits, batch.labels)
-                del logits, batch
-                if n_imm > 0 and ce.requires_grad:
-                    (ce / args.accum_users).backward()
-                    copy_grads_to_master(master, model)
-                    ce_sum_log += float(ce.detach().item())
-                    ce_cnt_log += 1
-                last_diag = diag
-                tot_raw += md["n_raw"]
-                tot_u += 1
-                acc_cnt += 1
+        print(
+            f"[EXP-008 {args.arm} | seed={args.seed}] Phase A: {len(phase_a_list)}u ({steps_a} steps, trunk FROZEN) | "
+            f"Phase B: {len(phase_b_list)}u ({steps_b} steps, trunk UNFROZEN lr={args.lr_trunk:.1e}->0) | "
+            f"max_rev={args.max_train_reviews:,} accum={args.accum_users}",
+            flush=True,
+        )
 
-                if md["n_raw"] > 100000:
-                    torch.cuda.empty_cache()
+        def _set_phase_requires_grad(trunk_on: bool):
+            for p in trunk_params:
+                p.requires_grad_(trunk_on)
+            for n, p in model.named_parameters():
+                if (n not in new_trunk_names) and (not n.startswith(head_prefixes)):
+                    p.requires_grad_(trunk_on)
+                else:
+                    p.requires_grad_(True)
 
-                if acc_cnt >= args.accum_users:
-                    lr_n, lr_h, lr_t = _lr_schedule(tot_steps, is_b, step_in_phase)
-                    for pg in opt.param_groups:
-                        pg["lr"] = lr_n if pg["name"] == "new" else (lr_h if pg["name"] == "head" else lr_t)
-                    all_p = [p for pg in opt.param_groups for p in pg["params"] if p.grad is not None]
-                    gn = float(torch.nn.utils.clip_grad_norm_(all_p, 1.0).item()) if all_p else 0.0
-                    opt.step()
-                    opt.zero_grad(set_to_none=True)
-                    model.copy_downcast_(master, dtype=torch.bfloat16)
-                    tot_steps += 1
-                    step_in_phase += 1
-                    acc_cnt = 0
+        def _lr_schedule(step_i: int, in_phase_b: bool, step_in_phase: int):
+            if not in_phase_b:
+                warm = min(1.0, (step_in_phase + 1) / max(1, int(0.1 * steps_a)))
+                prog = step_in_phase / max(1, steps_a)
+                cos = 0.5 + 0.5 * 0.5 * (1.0 + math.cos(math.pi * prog))
+                return args.lr_new * warm * cos, args.lr_head * warm * cos, 0.0
+            warm_b = min(1.0, (step_in_phase + 1) / max(1, min(50, int(0.08 * steps_b))))
+            prog_b = step_in_phase / max(1, steps_b)
+            cos_b = 0.5 * (1.0 + math.cos(math.pi * min(prog_b, 1.0)))
+            return args.lr_new * 0.5 * cos_b, args.lr_head * 0.75 * cos_b, args.lr_trunk * warm_b * cos_b
 
-                if tot_u % args.log_every == 0 or tot_u == total_users or (phase_name == "A" and tot_u == len(phase_a_list)):
-                    dt = time.perf_counter() - t0
-                    lr_n, lr_h, lr_t = _lr_schedule(tot_steps, is_b, step_in_phase)
-                    ce_avg = ce_sum_log / max(ce_cnt_log, 1)
-                    ce_sum_log, ce_cnt_log = 0.0, 0
-                    print(
-                        f"  [Ph-{phase_name} {tot_u}/{total_users}u | {tot_steps} steps | {tot_raw/dt:,.0f} rev/s | "
-                        f"lr_t={lr_t:.1e} lr_n={lr_n:.1e}] CE={ce_avg:.4f} diag={last_diag}",
-                        flush=True,
-                    )
+        ctx = mp.get_context("spawn")
+        t0 = time.perf_counter()
+        tot_raw = 0
+        tot_u = 0
+        tot_steps = 0
 
-        if acc_cnt > 0:
-            lr_n, lr_h, lr_t = _lr_schedule(tot_steps, is_b, step_in_phase)
-            for pg in opt.param_groups:
-                pg["lr"] = lr_n if pg["name"] == "new" else (lr_h if pg["name"] == "head" else lr_t)
-            all_p = [p for pg in opt.param_groups for p in pg["params"] if p.grad is not None]
-            if all_p:
-                torch.nn.utils.clip_grad_norm_(all_p, 1.0)
-            opt.step()
+        for phase_name, u_list, is_b in (("A", phase_a_list, False), ("B", phase_b_list, True)):
+            if not u_list:
+                continue
+            _set_phase_requires_grad(trunk_on=is_b)
+            model.train()
+            if extra_mod is not None:
+                extra_mod.train()
             opt.zero_grad(set_to_none=True)
-            model.copy_downcast_(master, dtype=torch.bfloat16)
-            tot_steps += 1
+            model.zero_grad(set_to_none=True)
 
-    train_secs = time.perf_counter() - t0
-    torch.save(
-        {
-            "arm": args.arm,
-            "master": master.state_dict(),
-            "extra_mod": extra_mod.state_dict() if extra_mod is not None else None,
-            "args": vars(args),
-        },
-        out_dir / f"{args.arm}_s{args.seed}.pth",
-    )
+            acc_cnt = 0
+            step_in_phase = 0
+            ce_sum_log = 0.0
+            ce_cnt_log = 0
+            last_diag = {}
+            jobs = [(u, args.max_train_reviews, args.seed + (10000 if is_b else 0)) for u in u_list]
+
+            with ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
+                for item in prefetch_map(pool, _worker_load_user, jobs, depth=args.workers):
+                    if item is None:
+                        continue
+                    batch_cpu, md = item
+                    batch = batch_cpu.to("cuda")
+                    del batch_cpu
+
+                    logits, diag = forward_arm_logits(args.arm, model, extra_mod, batch, md, picard_k=args.picard_k)
+                    ce, _, n_imm = compute_instant_losses(logits, batch.labels)
+                    del logits, batch
+                    if n_imm > 0 and ce.requires_grad:
+                        (ce / args.accum_users).backward()
+                        copy_grads_to_master(master, model)
+                        ce_sum_log += float(ce.detach().item())
+                        ce_cnt_log += 1
+                    last_diag = diag
+                    tot_raw += md["n_raw"]
+                    tot_u += 1
+                    acc_cnt += 1
+
+                    if md["n_raw"] > 100000:
+                        torch.cuda.empty_cache()
+
+                    if acc_cnt >= args.accum_users:
+                        lr_n, lr_h, lr_t = _lr_schedule(tot_steps, is_b, step_in_phase)
+                        for pg in opt.param_groups:
+                            pg["lr"] = lr_n if pg["name"] == "new" else (lr_h if pg["name"] == "head" else lr_t)
+                        all_p = [p for pg in opt.param_groups for p in pg["params"] if p.grad is not None]
+                        gn = float(torch.nn.utils.clip_grad_norm_(all_p, 1.0).item()) if all_p else 0.0
+                        opt.step()
+                        opt.zero_grad(set_to_none=True)
+                        model.copy_downcast_(master, dtype=torch.bfloat16)
+                        tot_steps += 1
+                        step_in_phase += 1
+                        acc_cnt = 0
+
+                    if tot_u % args.log_every == 0 or tot_u == total_users or (phase_name == "A" and tot_u == len(phase_a_list)):
+                        dt = time.perf_counter() - t0
+                        lr_n, lr_h, lr_t = _lr_schedule(tot_steps, is_b, step_in_phase)
+                        ce_avg = ce_sum_log / max(ce_cnt_log, 1)
+                        ce_sum_log, ce_cnt_log = 0.0, 0
+                        print(
+                            f"  [Ph-{phase_name} {tot_u}/{total_users}u | {tot_steps} steps | {tot_raw/dt:,.0f} rev/s | "
+                            f"lr_t={lr_t:.1e} lr_n={lr_n:.1e}] CE={ce_avg:.4f} diag={last_diag}",
+                            flush=True,
+                        )
+
+            if acc_cnt > 0:
+                lr_n, lr_h, lr_t = _lr_schedule(tot_steps, is_b, step_in_phase)
+                for pg in opt.param_groups:
+                    pg["lr"] = lr_n if pg["name"] == "new" else (lr_h if pg["name"] == "head" else lr_t)
+                all_p = [p for pg in opt.param_groups for p in pg["params"] if p.grad is not None]
+                if all_p:
+                    torch.nn.utils.clip_grad_norm_(all_p, 1.0)
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+                model.copy_downcast_(master, dtype=torch.bfloat16)
+                tot_steps += 1
+
+        train_secs = time.perf_counter() - t0
+        torch.save(
+            {
+                "arm": args.arm,
+                "master": master.state_dict(),
+                "extra_mod": extra_mod.state_dict() if extra_mod is not None else None,
+                "args": vars(args),
+            },
+            out_dir / f"{args.arm}_s{args.seed}.pth",
+        )
 
     # ---- PHASE 2: 100% WHOLE-HISTORY UNBROKEN EVALUATION ON eval_464 ----
     eval_users = list(pools[args.eval_pool])
@@ -927,7 +951,7 @@ def main():
     if args.arm == "arm2_snapshot_16b":
         eval_modes.append(("s8quant", True, args.picard_k))
     elif args.arm == "arm1_self_replace_0b":
-        eval_modes = [("k1", False, 1), ("k2", False, 2), ("main_k3", False, 3)]
+        eval_modes = [("k1", False, 1), ("k2", False, 2), ("main_k3", False, 3), ("k4", False, 4)]
 
     base_rows = [json.loads(l) for l in Path(args.base_eval_jsonl).open()] if Path(args.base_eval_jsonl).exists() else None
     ctl_rows = [json.loads(l) for l in Path(args.ctl_eval_jsonl).open()] if (args.ctl_eval_jsonl and Path(args.ctl_eval_jsonl).exists()) else None
