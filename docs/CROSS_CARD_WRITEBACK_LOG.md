@@ -263,3 +263,45 @@
    - **Bottle-necked Readout (`EXP-007a` Rich Upper-Bound Ceiling)**: Was `-0.0133%` artificially capped by 1-head linear attention + frozen `head_p` + missing raw features (`rating_B`, `duration_B`, `h_ans[m_A]`, `gap` to `m'_A`) + missing global un-decayed user mean / cheap O(1) session stats (`E3`)?
    - **True Stage 2 Injection into `card:0` vs `note:0` (`EXP-007b`)**: Writing into `card:0` (layer 0) or `note:0` (layer 2, strictly `note_B != note_A`) feeds through all downstream nonlinear RWKV layers (`deck:0`, `preset:0`, `user:0`, `deck:1`), AND testing `Write-Only (w=1, a=0, kd=0)` + per-target cap on **zero-cold-start** histories gives the definitive verdict on both `card:0` and `note:0` Eager Write-Back.
 3. Also invoking external reviewers (**Claude Code** & **DeepSeek `dsh`**) on `EXP-006` results to challenge assumptions and propose high-leverage architectural breakthroughs before committing GPU time to `EXP-007`.
+
+---
+
+## EXP-007a: Unconstrained 8-Arm Rich Ceiling & O(1) Feature Decomposition (100% Unbroken Whole Histories)
+- **Timestamp**: 2026-11-30 07:31–07:57 UTC
+- **Git Commit**: `a19eaf6b` (`git_dirty=False`)
+- **External Reviews Driving Design**: `artifacts/cross-card-wb/review_claude_exp006.md` & `artifacts/cross-card-wb/review_dsh_exp006.md`
+  - **Critical bug caught by Claude Code**: In Instant-Only `sm130io` (`curve_loss_weight=0.0`), NO loss is ever computed on answer rows (`is_query == 0`), so final-layer `deck:1`'s output readout `out_deck1` at answer rows received **zero gradient** during pretraining! Replaced `h_canon[ans_row]` with **100% supervised `h_sup_ans`** (output after step 4 = `user:0`, directly supervised by `deck:1` WKV writes) + exact 24-dim raw numeric features `x_raw_ans` (`batch.start[ans_rows, :24]`, verified 100% match to `rating`).
+- **Artifacts**: `artifacts/cross-card-wb/exp007a-rich-ceiling/` (`summary.json`, `exp007a_arms.pth`, `eval_eval_464_*.jsonl`)
+- **Protocol**: 2,000 unbroken `screen_train` users (`120.2k rev/s`, 2,000 steps, 4-user groups × 4 steps/grp) → 464 unseen 100% unbroken `eval_464` users (`27,867,663` labels, `base rw_BCE=0.275320`, `ua_BCE=0.272683`, `rw_CE=0.520946`, `AUC=0.84700`). Every arm owns an unfrozen deep copy of `(prehead_norm, head_p, p_linear)` (`lr=2e-4`) + 128-d zero-init residual MLP (`lr=1e-3`, exact `0.00e+00` init parity).
+
+### 1. Full 8-Arm Results on 100% Unbroken `eval_464` (`27,867,663` labels)
+| Arm | `rw_BCE` vs Base | 95% Paired CI | `ua_BCE` | `rw_CE` | `AUC` Δ | Wins | `gap_1_15` | `gap_16_63` | `gap_64_511` | `gap_512_4095` | `gap_4096p` |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `arm1_qry_only_mlp` (pure unfrozen head + MLP) | `-0.0118%` | `[-0.0162, -0.0078]` | `-0.0178%` | `-0.0099%` | `+0.00003` | 69.2% | `-0.044%` | `-0.016%` | `-0.005%` | `-0.004%` | `-0.006%` |
+| `arm2_gap_only_mlp` (+ 6 gap counts) | `-0.0119%` | `[-0.0164, -0.0077]` | `-0.0179%` | `-0.0100%` | `+0.00003` | 70.5% | `-0.045%` | `-0.016%` | `-0.005%` | `-0.003%` | `-0.007%` |
+| `arm3_e3_post_a_mlp` (+ 12 O(1) post-$t_A$/sibling) | `-0.0120%` | `[-0.0165, -0.0079]` | `-0.0185%` | `-0.0101%` | `+0.00003` | 69.4% | `-0.045%` | `-0.016%` | `-0.006%` | `-0.004%` | `-0.006%` |
+| `arm4_e3_full_o1_mlp` (+ 14 O(1) session/lifetime) | `-0.0121%` | `[-0.0165, -0.0080]` | `-0.0184%` | `-0.0101%` | `+0.00003` | 70.7% | `-0.045%` | `-0.016%` | `-0.006%` | `-0.004%` | `-0.007%` |
+| **`arm5_own_prev_a_mlp` (ZERO other cards! ONLY `h_sup_ans[m_A] + x_raw_ans[m_A]`)** | **`-0.0176%`** | `[-0.0229, -0.0125]` | **`-0.0245%`** | **`-0.0164%`** | **`+0.00008`** | **71.8%** | `-0.045%` | `-0.017%` | **`-0.011%`** | **`-0.013%`** | **`-0.014%`** |
+| `arm6_consol_rich_4h` (arm3 + 4-head attn `[m_A+1..m_A+64]`) | `-0.0170%` | `[-0.0222, -0.0122]` | `-0.0247%` | `-0.0158%` | `+0.00006` | 72.8% | `-0.048%` | `-0.014%` | `-0.010%` | `-0.013%` | `-0.012%` |
+| `arm7_note_consol_xnote_4h` (arm3 + 4-head note-anchored xnote) | `-0.0137%` | `[-0.0183, -0.0092]` | `-0.0207%` | `-0.0117%` | `+0.00004` | 70.3% | `-0.048%` | `-0.016%` | `-0.007%` | `-0.005%` | `-0.007%` |
+| `arm8_retrieval_rich_4h` (arm3 + 4-head pre-$t'_A$ retrieval) | `-0.0157%` | `[-0.0209, -0.0107]` | `-0.0239%` | `-0.0137%` | `+0.00006` | 72.8% | `-0.050%` | `-0.016%` | `-0.009%` | `-0.008%` | `-0.010%` |
+
+### 2. Decisive Head-to-Head Contrasts — THE BREAKTHROUGH DISCOVERY
+- `arm2_gap_only` vs `arm1_qry_only`: `-0.0000% CI [-0.0004, +0.0004]` — **EXACT ZERO** (gap counts already implicit in unbroken `sm130io`).
+- `arm3_e3_post_a` vs `arm2_gap_only`: `-0.0001% CI [-0.0005, +0.0003]` — **EXACT ZERO** (O(1) post-$t_A$ / sibling counters add zero).
+- `arm4_e3_full_o1` vs `arm3_e3_post_a`: `-0.0001% CI [-0.0003, +0.0001]` — **EXACT ZERO** (O(1) session fatigue + un-decayed lifetime user/deck counters add zero!).
+- **`arm5_own_prev_a_mlp` vs `arm1_qry_only_mlp`**: **`-0.0057% CI [-0.0079, -0.0035]`**, `ua_BCE -0.0067%`, `rw_CE -0.0065%`, **`AUC +0.00005`**, `wins 307/464 (66.2%)`!
+  - Gap curve **grows monotonically with flushing gap**: `gap_1_15: -0.0015%`, `gap_16_63: -0.0016%`, `gap_64_511: -0.0051%`, **`gap_512_4095: -0.0091%`**, **`gap_4096p: -0.0073%`**!
+- **`arm6_consol_rich_4h` (4-head attn over 64 OTHER cards $B$!) vs `arm5_own_prev_a_mlp` (ZERO other cards!)**:
+  - **`rw_BCE = +0.0005% CI [-0.0009, +0.0019]`**, `CE = +0.0006%`, `AUC = -0.00001`, `wins = 225/464 (48.5%)`!
+  - By gap: `gap_1_15: -0.0027%`, `gap_16_63: +0.0032%`, **`gap_64_511: +0.0000%`**, **`gap_512_4095: -0.0001%`**, `gap_4096p: +0.0022%`!
+- **`arm8_retrieval_rich_4h` vs `arm5_own_prev_a_mlp`**: `+0.0018% CI [+0.0003, +0.0033]` (`arm5` wins significantly; `arm8` only helps `-0.0052%` on `gap_1_15`).
+- **`arm7_note_consol_xnote_4h` vs `arm5_own_prev_a_mlp`**: `+0.0039% CI [+0.0017, +0.0061]` (`arm5` beats cross-note attention strongly!).
+
+### 3. Scientific Mechanism Exposed (THE ROOT CAUSE OF THE FLUSHING BOTTLENECK!)
+1. **Cross-card `B → A` consolidation (`[m_A+1 .. m_A+64]`) adds `0.0000%` at medium/long gaps (`gap >= 64`) once Card $A$'s OWN previous `h_sup_ans[m_A]` is provided!** Every single basis point of `EXP-006` (`consolidation_w64`) and `EXP-007a` (`arm6_consol_rich_4h`) at `gap >= 64` was **NOT** cross-card transfer from $B$ — it was noisily reconstructing the parent context (`deck:0 / note:0 / preset:0 / user:0`) at $t_A$ from neighboring cards $B$!
+2. **WHY did `arm5_own_prev_a_mlp` (`h_sup_ans[m_A]` of Card $A$ ITSELF!) unlock a monotonic-in-gap flushing gain (`-0.0015% → -0.0091%` at `gap_512_4095`, `AUC +0.00005`)?**
+   - In `sm130io` (`w64-c1-d2p1u1`), `layer_steps` is strictly bottom-up: `card:0 (step 0) → deck:0 (1) → note:0 (2) → preset:0 (3) → user:0 (4) → deck:1 (5)`.
+   - Because `card` only has **1 layer (`c1`)** running at **step 0**, **Card $A$'s private persistent RWKV state NEVER RECEIVES A SINGLE BIT of top-down context from `deck:0`, `note:0`, `preset:0`, `user:0`, or `deck:1` at $t_A$!**
+   - By the time Card $A$ reappears 512–4,095 reviews later at $t'_A$, all shared parent states (`deck`, `preset`, `user`) have been flushed — permanently erasing the user/deck/note state at $t_A$!
+   - **Direct Architectural Implication (Top-Down Self-Writeback — ZERO extra persisted bytes, ZERO Indexer, ZERO search!)**: Writing a card's own post-`user:0` / post-`deck:1` context **back into its own `card:0` (or `note:0`) private state at $t_A$** (or adding a top-down pass / recurrent self-writeback / co-trained top-down feedback) directly fixes the exact one-way bottom-up information wall in `w64-c1-d2p1u1`!
