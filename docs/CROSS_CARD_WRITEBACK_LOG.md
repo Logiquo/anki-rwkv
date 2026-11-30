@@ -455,3 +455,13 @@
       - Long-gap flushing curve vs `arm0_ctl`: `gap_1_15: -0.007%`, `gap_16_63: -0.016%`, `gap_64_511: -0.046%`, **`gap_512_4095: -0.072%`**, **`gap_4096p: -0.092%`**!
   - **Head-to-Head `arm1_v2_unrolled` vs V1 `arm1_self_replace_0b` (`k4`, paired bootstrap)**:
     - `rw_BCE = -0.0041% CI [-0.0106, +0.0032]`, **`ua_BCE = -0.0080%` (+19.6% over V1!)**, **`rw_CE = -0.0083% CI [-0.0134, -0.0025]` (statistically significant +18.8% over V1!)**, `wins = 270/464 (58.2%)`; long-gap gains concentrated cleanly in `gap_512_4095: -0.0087%` and **`gap_4096p: -0.0131%`**!
+- **`arm1_v2_card_and_note` (seed 2025, `+0 B/card + 0 B/note` Dual-Stream V2: writes `h_sup` via Delta-Rule Self-Replace into BOTH `card:0` AND `note:0`, `ugp=2`)**:
+  - Train: `78.6k rev/s`, 1,250 steps, `a_card` climbed `0.0256 → 0.0449`, `a_note` converged to `0.0167`.
+  - **Picard Fixed-Point Convergence on 100% Unbroken `eval_464` (`27,867,663` labels)**:
+    - `k1` (0 writes): `rw_BCE = 0.275294` (`+0.0053%` vs `arm0_ctl`).
+    - `main_k3` (2 writes): **`rw_BCE = 0.275128`** (`-0.0697%` vs frozen base, `AUC +0.00029`, `wins = 382/464 = 82.3%`; **`-0.0549% CI [-0.0685, -0.0415]` vs `arm0_ctl`**, **`gap_4096p = -0.100%`**).
+    - **`k4` (3 writes)**: **`rw_BCE = 0.275128`** (IDENTICAL to all 6 decimal places to `main_k3`!).
+      - **vs Frozen Base**: **`rw_BCE = -0.0697% CI [-0.0874, -0.0498]`**, **`ua_BCE = -0.0796%`**, **`rw_CE = -0.0638%`**, `AUC = +0.00027`, `wins = 381/464 (82.1%)`.
+      - **vs Unfrozen `arm0_ctl` (s2025)**: **`rw_BCE = -0.0550% CI [-0.0685, -0.0417]`**, **`ua_BCE = -0.0508%`**, **`rw_CE = -0.0527%`**, `AUC = +0.00019`, **`wins = 352/464 (75.9%)`**, **`gap_4096p = -0.099%`**!
+  - **Head-to-Head `arm1_v2_card_and_note` vs `arm1_v2_unrolled` (card-only, `k4`, paired bootstrap)**:
+    - `rw_BCE = -0.0020% CI [-0.0045, +0.0006]`, `ua_BCE = -0.0021%`, `rw_CE = -0.0003%`, `AUC = +0.00002`, `wins = 259/464 (55.8%)`, **`gap_4096p = -0.0076%`** — clean, consistent modest bonus from adding `note:0` top-down self-replace on top of `card:0` at `+0 B` extra state!
