@@ -80,16 +80,21 @@ from scripts.exp009_self_replace_lab import (
 )
 from scripts.verify_arm1_online_parity import _block_single_step
 
-STREAM_NAME_TO_STEP = {"card": (0, 0), "deck": (1, 1), "note": (2, 2)}  # name -> (stream_idx, step_idx)
+STREAM_NAME_TO_IDX = {"card": 0, "deck": 1, "note": 2}
+STREAM_IDX_TO_NAME = {0: "card", 1: "deck", 2: "note"}
+
+DECK_LAST_STEPS = [(0, 0), (2, 0), (3, 0), (4, 0), (1, 0)]  # card:0 -> note:0 -> preset:0 -> user:0 -> deck:0
 
 ARM_SPECS = {
-    "d1_ctl":          {"arch": "w64-c1-d1p1u1", "streams": (),                         "kind": "none",   "B": 0},
-    "d2_ctl":          {"arch": "w64-c1-d2p1u1", "streams": (),                         "kind": "none",   "B": 0},
-    "d1_cd_shared36":  {"arch": "w64-c1-d1p1u1", "streams": ("card", "deck"),           "kind": "shared", "B": 36},
-    "d1_cdn_shared24": {"arch": "w64-c1-d1p1u1", "streams": ("card", "deck", "note"),   "kind": "shared", "B": 24},
-    "d1_cdn_full128":  {"arch": "w64-c1-d1p1u1", "streams": ("card", "deck", "note"),   "kind": "full",   "B": 128},
-    "d2_cn_shared32":  {"arch": "w64-c1-d2p1u1", "streams": ("card", "note"),           "kind": "shared", "B": 32},
-    "d2_cdn_shared24": {"arch": "w64-c1-d2p1u1", "streams": ("card", "deck", "note"),   "kind": "shared", "B": 24},
+    "d1_ctl":                    {"arch": "w64-c1-d1p1u1", "streams": (),                         "kind": "none",   "B": 0,   "layer_steps": None,            "h_sup_step": 4},
+    "d2_ctl":                    {"arch": "w64-c1-d2p1u1", "streams": (),                         "kind": "none",   "B": 0,   "layer_steps": None,            "h_sup_step": 4},
+    "d1_cd_shared36":            {"arch": "w64-c1-d1p1u1", "streams": ("card", "deck"),           "kind": "shared", "B": 36,  "layer_steps": None,            "h_sup_step": 4},
+    "d1_cdn_shared24":           {"arch": "w64-c1-d1p1u1", "streams": ("card", "deck", "note"),   "kind": "shared", "B": 24,  "layer_steps": None,            "h_sup_step": 4},
+    "d1_cdn_full128":            {"arch": "w64-c1-d1p1u1", "streams": ("card", "deck", "note"),   "kind": "full",   "B": 128, "layer_steps": None,            "h_sup_step": 4},
+    "d2_cn_shared32":            {"arch": "w64-c1-d2p1u1", "streams": ("card", "note"),           "kind": "shared", "B": 32,  "layer_steps": None,            "h_sup_step": 4},
+    "d2_cdn_shared24":           {"arch": "w64-c1-d2p1u1", "streams": ("card", "deck", "note"),   "kind": "shared", "B": 24,  "layer_steps": None,            "h_sup_step": 4},
+    "d1_deck_last_ctl":          {"arch": "w64-c1-d1p1u1", "streams": (),                         "kind": "none",   "B": 0,   "layer_steps": DECK_LAST_STEPS, "h_sup_step": 4},
+    "d1_deck_last_cn_shared32":  {"arch": "w64-c1-d1p1u1", "streams": ("card", "note"),           "kind": "shared", "B": 32,  "layer_steps": DECK_LAST_STEPS, "h_sup_step": 4},
 }
 
 
@@ -246,6 +251,9 @@ def build_5l_arm(arm_name: str, init_mode: str, ckpt_path: Path, device: torch.d
 
     master = master.to(device)
     model = variants.build(spec["arch"]).to(device).selective_cast(torch.bfloat16)
+    if spec.get("layer_steps") is not None:
+        master.layer_steps = list(spec["layer_steps"])
+        model.layer_steps = list(spec["layer_steps"])
     model.copy_downcast_(master, dtype=torch.bfloat16)
     master.curve_loss_weight = 0.0
     model.curve_loss_weight = 0.0
@@ -388,12 +396,9 @@ def forward_5l_arm(
     real_tkey = 2 * torch.arange(n_canon, device=device, dtype=torch.long)
     virt_tkey = 2 * ans_rows + 1
     max_tkey = 2 * n_canon
-    # Step index where `h_sup` (post-user:0) is extracted:
-    # - 5-layer [(0,0),(1,0),(2,0),(3,0),(4,0)]: user:0 is step 4 (last step!)
-    # - 6-layer [(0,0),(1,0),(2,0),(3,0),(4,0),(1,1)]: user:0 is step 4 (n_steps - 2)
-    h_sup_step = 4
+    h_sup_step = spec.get("h_sup_step", 4)
     n_steps = len(model.layer_steps)
-    assert model.layer_steps[h_sup_step] == (4, 0), f"Expected user:0 at step 4, got {model.layer_steps}"
+    assert 0 <= h_sup_step < n_steps, f"Invalid h_sup_step {h_sup_step} for {model.layer_steps}"
 
     def _run_layer0_with_writes(block, x_in_canon, stream_idx: int, sname: str, writes):
         """Exact layer-0 forward with optional interleaved virtual Delta-Rule writes.
@@ -447,7 +452,11 @@ def forward_5l_arm(
             outs.append(x_out.reshape(-1, D))
         return x_in_canon.index_copy(0, ft[stream_idx], torch.cat(outs, 0).index_select(0, fp[stream_idx])), v0_splits
 
-    step_to_target = {STREAM_NAME_TO_STEP[s][1]: s for s in target_streams}
+    step_to_target = {
+        step_idx: STREAM_IDX_TO_NAME[si]
+        for step_idx, (si, li) in enumerate(model.layer_steps)
+        if li == 0 and STREAM_IDX_TO_NAME.get(si) in target_streams
+    }
 
     def _one_pass(prev_tensors: tuple | None, need_final: bool):
         x = model.features2card(batch_start)
@@ -550,7 +559,12 @@ def run_online_5l_fp32(arm_name: str, master, extra_mod, batch, meta: dict, forc
         cm_prev[(i, l)] = torch.zeros((ne, D), device=device, dtype=torch.float32)
         seen[(i, l)] = np.zeros(ne, dtype=bool)
 
-    step_to_target = {STREAM_NAME_TO_STEP[s][1]: s for s in target_streams}
+    step_to_target = {
+        step_idx: STREAM_IDX_TO_NAME[si]
+        for step_idx, (si, li) in enumerate(master.layer_steps)
+        if li == 0 and STREAM_IDX_TO_NAME.get(si) in target_streams
+    }
+    h_sup_step = spec.get("h_sup_step", 4)
     x_finals = torch.empty((n_rows, D), device=device, dtype=torch.float32)
     for t in range(n_rows):
         is_skip = bool(is_query_np[t])
@@ -572,13 +586,13 @@ def run_online_5l_fp32(arm_name: str, master, extra_mod, batch, meta: dict, forc
                 seen[(i, l)][e] = True
             if step_idx in step_to_target:
                 captured[step_to_target[step_idx]] = x
-            if step_idx == 4:
+            if step_idx == h_sup_step:
                 h_sup = x
         x_finals[t : t + 1] = x
         if (not is_skip) and extra_mod is not None:
             sup_proj = extra_mod.encode_sup(h_sup)
             for sname in target_streams:
-                si = STREAM_NAME_TO_STEP[sname][0]
+                si = STREAM_NAME_TO_IDX[sname]
                 e = int(stream_uids[si][t])
                 vr, vk, vv, vw, va, vkd, _ = extra_mod.forward_stream(
                     sname, h_sup, captured[sname], sup_proj=sup_proj, force_zero_gate=force_zero_gate
@@ -604,8 +618,11 @@ def run_self_checks(arm_name: str, init_mode: str, ckpt_path: Path, device: torc
     b_fp32 = copy.deepcopy(b_gpu)
     b_fp32.start = b_fp32.start.float()
 
-    # 1) Zero-gate parity vs pure ctl of same depth
-    ctl_arm = "d1_ctl" if ARM_SPECS[arm_name]["arch"] == "w64-c1-d1p1u1" else "d2_ctl"
+    # 1) Zero-gate parity vs pure ctl of same depth & ordering
+    if ARM_SPECS[arm_name].get("layer_steps") == DECK_LAST_STEPS:
+        ctl_arm = "d1_deck_last_ctl"
+    else:
+        ctl_arm = "d1_ctl" if ARM_SPECS[arm_name]["arch"] == "w64-c1-d1p1u1" else "d2_ctl"
     with torch.no_grad():
         lg_ctl, _ = forward_5l_arm(ctl_arm, model, None, b_gpu, md, picard_k=1)
         lg_z, _ = forward_5l_arm(arm_name, model, extra_mod, b_gpu, md, picard_k=3, force_zero_gate=True)

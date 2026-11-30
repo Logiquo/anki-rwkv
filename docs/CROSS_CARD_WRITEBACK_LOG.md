@@ -628,6 +628,23 @@
     - **vs Matched Unfrozen 6L `arm0_ctl` (s2025)**: **`rw_BCE = -0.0453% CI [-0.0571, -0.0344]`**, `ua_BCE = -0.0406%`, `rw_CE = -0.0439%`, **`AUC = +0.00019`**, **`wins = 346/464 (74.6%)`**, **`gap_4096p = -0.0855%`**!
   - **`WB05` Compression Verdict**: Cutting writer parameters by **`4.82×` (`85,136 → 17,648`, `+9.5%` weights instead of `+46.0%`)** retains **`82.4%`** of the full 2k `rw_BCE` gain (`-0.0453%` vs `-0.0550%`) and **`100%`** of its `AUC` gain (`+0.00019` vs `+0.00019`) — confirming the gain is NOT an `+85k` capacity artifact and offering an ultra-compact `+17.6 KB` int8 shipping option!
 
+---
+
+## EXP-012: True Unconfounded From-Scratch Showdown (`Muon 2.5e-3 + AdamW 7e-4`, WSD `one_minus_sin`) — 6-Layer `d2p1u1` vs 5-Layer `d1p1u1` Variants (2026-11-30)
+
+- **Protocol (Pilot Screen)**: Random initialization (`seed=2025`), `screen_train` 2,000u (`108,182,229` raw reviews, `1,000` `Muon+AdamW` updates, `accum_users=2`, `max_train_reviews=163,840`, WSD `warmup=20, decay_start=0.70, one_minus_sin → 0`), evaluated on 100% unbroken `eval_464` (`27,867,663` labels).
+- **Arm 12a — `d2_ctl` (Scratch Stock 6-Layer `w64-c1-d2p1u1`, `185,057` params, `726.2 s` @ `149.0k rev/s`)**:
+  - `eval_464`: `rw_BCE = 0.288412`, `ua_BCE = 0.283994`, `rw_CE = 0.550645`, `ua_AUC = 0.82994` (`+4.7555%` vs fully pretrained `sm130io`, confirming 1,000 whole-user steps is an early-regime pilot screen prior to full-step convergence).
+- **Arm 12b — `d1_ctl` (Scratch Stock 5-Layer `w64-c1-d1p1u1`, `165,332` params, `688.8 s` @ `157.1k rev/s`)**:
+  - `eval_464`: `rw_BCE = 0.289784`, `ua_BCE = 0.284730`, `rw_CE = 0.554182`, `ua_AUC = 0.82808`.
+  - **vs Matched Scratch 6-Layer `d2_ctl`**: **`rw_BCE = +0.4755% CI [+0.3202, +0.6562]`**, `ua_BCE = +0.2592%`, `rw_CE = +0.6423%`, `AUC = -0.00187`, `wins = 108/464 (23.3%)`, `gap_1_15: +0.374%`, `gap_4096p: +0.596%`!
+- **Critical Diagnostic Insight**: Removing `deck:1` hurts **`+0.4755%` even FROM SCRATCH** (matching warm-start's `+0.3950%` and `gap_4096p: +0.60%`!), proving the loss is a **real intrinsic architectural effect** of losing post-`user:0` `deck` readout (and/or top-layer `channel_mixer`), NOT merely warm-start surgery shock!
+- **Next Architectural Iteration (`EXP-012` Batch 2)**: Test BOTH mechanisms head-to-head on the exact same scratch protocol:
+  1. `d1_deck_last_ctl` (5 layers reordered `card:0 → note:0 → preset:0 → user:0 → deck:0`, `165,332` params, ZERO `deck:1`, ZERO writeback — puts `deck:0` + its `channel_mixer` AFTER `user:0` right before `Head`!).
+  2. `d1_cdn_shared24` (standard-order 5 layers + 3-stream `card+deck+note` Self-Replace, `183,756` params < 6L!).
+  3. `d1_deck_last_cn_shared32` (reordered 5 layers `card:0 → note:0 → preset:0 → user:0 → deck:0` + 2-stream `card+note` Self-Replace from post-`deck:0`, **`182,980` params < 6L!**).
+
+
 
 
 
