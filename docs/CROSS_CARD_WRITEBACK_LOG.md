@@ -443,3 +443,15 @@
   - **`k4` vs Unfrozen `arm0_ctl`**: **`rw_BCE = +0.0003% CI [-0.0013, +0.0021]`**, `ua_BCE = -0.0014%`, **`rw_CE = -0.0000%`**, **`AUC = +0.00000`**.
     - Gap bins vs `arm0_ctl`: `gap_1_15: -0.000%`, `gap_16_63: +0.002%`, `gap_64_511: +0.001%`, `gap_512_4095: -0.001%`, `gap_4096p: +0.001%`.
   - **Causal Verdict**: **EXTRA 2ND `card:0` WKV STEP CONTRIBUTES EXACTLY `0.000%` (`+0.0003%`)!** Therefore **100% of `arm1_self_replace_0b`'s `-0.0489%` (`-0.079%` at `gap_4096p`) gain comes strictly from top-down parent-hierarchy feedback (`deck:0 + note:0 + preset:0 + user:0 → card:0`)!**
+- **`arm1_v2_unrolled` (seed 2025, `+0 B/card` V2: per-head gates `g_H` + residual parent input `[LN(h_sup), LN(h_sup - h_card0)]` + un-starved init + 1-step unrolled phantom gradient `ugp=2`)**:
+  - Train: `88.5k rev/s`, 1,250 steps (Phase B peak VRAM `14.43 GB` on 163k user via gradient checkpointing), `a_eff` climbed `0.0249 → 0.0444` (**2.6× stronger than V1** while remaining cleanly contractive!).
+  - **Picard Fixed-Point Convergence on 100% Unbroken `eval_464` (`27,867,663` labels)**:
+    - `k1` (0 writes): `rw_BCE = 0.275290` (`+0.0040%` vs `arm0_ctl`).
+    - `k2` (1 write):  `rw_BCE = 0.275134` (`-0.0526%` vs `arm0_ctl`, `rw_CE -0.0522%`).
+    - `main_k3` (2 writes): **`rw_BCE = 0.275134`** (`-0.0676%` vs frozen base, `wins = 381/464 = 82.1%`; **`-0.0528% CI [-0.0653, -0.0407]` vs `arm0_ctl`**).
+    - **`k4` (3 writes)**: **`rw_BCE = 0.275133`** — converged to 6th decimal (`0.000001` diff vs `k3`)!
+      - **vs Frozen Base**: **`rw_BCE = -0.0678% CI [-0.0841, -0.0494]`**, **`ua_BCE = -0.0776%`**, **`rw_CE = -0.0635%`**, `AUC = +0.00025`, `wins = 378/464 (81.5%)`.
+      - **vs Unfrozen `arm0_ctl` (s2025)**: **`rw_BCE = -0.0530% CI [-0.0654, -0.0408]`**, **`ua_BCE = -0.0487%`**, **`rw_CE = -0.0524%`**, `AUC = +0.00017`, **`wins = 347/464 (74.8%)`**.
+      - Long-gap flushing curve vs `arm0_ctl`: `gap_1_15: -0.007%`, `gap_16_63: -0.016%`, `gap_64_511: -0.046%`, **`gap_512_4095: -0.072%`**, **`gap_4096p: -0.092%`**!
+  - **Head-to-Head `arm1_v2_unrolled` vs V1 `arm1_self_replace_0b` (`k4`, paired bootstrap)**:
+    - `rw_BCE = -0.0041% CI [-0.0106, +0.0032]`, **`ua_BCE = -0.0080%` (+19.6% over V1!)**, **`rw_CE = -0.0083% CI [-0.0134, -0.0025]` (statistically significant +18.8% over V1!)**, `wins = 270/464 (58.2%)`; long-gap gains concentrated cleanly in `gap_512_4095: -0.0087%` and **`gap_4096p: -0.0131%`**!
