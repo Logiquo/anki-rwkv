@@ -340,3 +340,22 @@
 3. **Definitive Verdict on `card` vs `note` Top-Down Memory (`b7 vs b8`)**:
    - **`b7_topdown_card_rwkv` vs `b1`**: **`-0.0059% CI [-0.0076, -0.0042]`**, `ua_BCE -0.0073%`, `rw_CE -0.0069%`, `AUC +0.00006`, `wins 300/464` — matching `b6`'s `rw_BCE` (`-0.0168%`) while beating `b6` on `ua_BCE` (`-0.0247%` vs `-0.0240%`), `rw_CE` (`-0.0154%` vs `-0.0149%`), and win rate (`72.6%` vs `72.2%`) with **ZERO cross-card attention**!
    - **`b8_topdown_note_rwkv` vs `b7_topdown_card_rwkv`**: **`+0.0043% CI [+0.0029, +0.0058]`** (`b8` loses decisively to `b7` at `gap >= 64`: `+0.004%`, `+0.006%`, `+0.007%`) because multi-card notes overwrite/flush the note state across sibling cards reviewed on different days, whereas `card_id` is strictly private to Card $A$!
+
+---
+
+## EXP-008: Unfrozen Two-Phase Top-Down Co-Training (`+0B` / `+16B` / `+1024B` vs Matched Multi-Seed Control)
+- **Timestamp**: Started 2026-11-30 08:42 UTC (in progress, sequential arms)
+- **Git Commit (code)**: `0e18180f` (`scripts/exp008_unfrozen_topdown.py`; all init parity `0.000e+00`, causality `0.000e+00`, and gradient flow checks PASSED)
+- **External Review Driving Design**: `artifacts/cross-card-wb/review_claude_exp007b.md`
+- **Protocol**: Two-phase unfrozen AdamW with FP32 master weights + BF16 compute (`max_train_reviews=163,840` start=0, zero cold-start, `accum_users=2`):
+  - **Phase A** (`500u`, 250 steps): trunk FROZEN; new modules `lr=1e-3`, Instant head `lr=2e-4`.
+  - **Phase B** (`2,000u`, 1,000 steps): full trunk UNFROZEN `lr_trunk=7e-5 → 0` (50-step linear warmup + cosine), new `5e-4 → 0`, head `1.5e-4 → 0`.
+  - **Evaluation**: 100% WHOLE-HISTORY UNBROKEN `eval_464` (`27,867,663` labels, frozen base `rw_BCE=0.275320`, `ua_BCE=0.272683`, `AUC=0.84700`).
+- **Artifacts**: `artifacts/cross-card-wb/exp008-unfrozen/`
+
+### Completed Arms So Far
+- **`arm0_ctl` (seed 2025, Unfrozen `w64-c1-d2p1u1` Matched Control, `+0 B/card`)**:
+  - Train: `156.2k rev/s`, 1,250 steps; Eval: `129.0k rev/s`, `rw_BCE = 0.275279`.
+  - **vs Frozen Base**: `rw_BCE = -0.0148% CI [-0.0231, -0.0043]`, `ua_BCE = -0.0288%`, `rw_CE = -0.0111%`, `AUC = +0.00008`, `wins = 322/464 (69.4%)`.
+  - Gaps vs Frozen Base: `gap_1_15: -0.070%`, `gap_16_63: -0.020%`, `gap_64_511: -0.004%`, `gap_512_4095: -0.005%`, `gap_4096p: +0.002%`.
+  - Gate check PASSED: unfrozen recipe causes zero trunk damage (improves slightly on unbroken histories), and confirms flat/zero long-gap gain without top-down card memory!
