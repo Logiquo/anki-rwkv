@@ -26,6 +26,7 @@ import random
 import subprocess
 import sys
 import time
+import traceback
 from typing import Optional
 
 os.environ["EXPERTIUM_END_TO_START"] = "1"
@@ -613,12 +614,17 @@ def run_stage1(args, pools):
                 ce_s1, bce_s1, n_imm = compute_instant_losses(p_s1, batch.labels)
 
                 loss = ce_s1 + args.lambda_idx * loss_idx
+                if n_imm == 0 or not loss.requires_grad:
+                    continue
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
                 opt.step()
 
                 tot_raw += n_raw
                 step += 1
+
+                if step % 1000 == 0:
+                    torch.save({"indexer": indexer.state_dict(), "teacher": teacher.state_dict(), "args": vars(args), "step": step}, out_dir / "stage1.pth")
 
                 if step % args.log_every == 0 or step == total_steps:
                     dt = time.perf_counter() - t_start
@@ -785,6 +791,8 @@ def run_stage2(args, pools):
                     if args.gate_reg > 0.0 and info["num_edges"] > 0:
                         loss = loss + args.gate_reg * info["gates"].mean()
 
+                if n_imm == 0 or not loss.requires_grad:
+                    continue
                 loss.backward()
 
                 # Copy BF16 trunk gradients to FP32 master when trunk is unfrozen
@@ -803,6 +811,12 @@ def run_stage2(args, pools):
 
                 tot_raw += n_raw
                 step += 1
+
+                if step % 1000 == 0:
+                    save_obj = {"indexer": indexer.state_dict(), "writer": writer.state_dict(), "args": vars(args), "step": step}
+                    if trunk_params:
+                        save_obj["master"] = master.state_dict()
+                    torch.save(save_obj, out_dir / "stage2.pth")
 
                 if step % args.log_every == 0 or step == total_steps:
                     dt = time.perf_counter() - t_start
@@ -939,4 +953,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    exit_code = 0
+    try:
+        main()
+    except BaseException:
+        traceback.print_exc()
+        exit_code = 1
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(exit_code)
