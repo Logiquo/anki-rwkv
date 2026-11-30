@@ -170,3 +170,21 @@
   2. Gain concentrates exclusively in `longest 150` users (`>32,768` rev, which experience zero-state chunk resets under `eval_chunk=32768`, whereas `sm130io` was trained with carried-state!).
   3. `g_mean` drifted up to `0.80` (`90%` of Top-3 edges pass `tau=0.5`).
 - **Next Step**: Run `scripts/diagnose_exp005.py` to separate (a) chunk-reset / cold-start compensation vs unbroken Segment-0 gain, (b) targeted card-to-card Push vs randomly permuted target cards, and (c) calibration shift vs discrimination, BEFORE deciding our next architectural & training iteration (including carried-state training/eval & wider window `W`).
+
+---
+
+## EXP-005-DIAG — Deep Scientific Diagnosis Exposes Cold-Start Reset Confound & Sink-Card Collapse (2026-11-30)
+
+- **Commit**: `b808597b` (`scripts/diagnose_exp005.py` + Indexer distribution audit on 5 users × 8,192 rev)
+- **Critical Finding #1 — The `-0.0506%` Gain in `EXP-005` (and `-0.0428%` in `EXP-004b`) Was a Cold-Start Chunk-Reset Artifact!**:
+  - Stratified 40 unseen `eval_464` users (20 shortest + 20 longest, up to 3 segments × 32,768 rev) comparing **Segment 0 (true unbroken history from review #1, NO reset)** vs **Segments ≥ 1 (cold-start zero-state reset at `32,768`)**, PLUS a **Random-Target Permutation Control (`Stage2(Rand3)`: 3 random targets $A$ in the window instead of Top-3)**:
+    - `short_seg0` (`n=73,400`, unbroken): `Stage1 = +0.0267%`, `Stage2(Top3) = +0.0516%`, `Stage2(Rand3) = +0.0759%` (**BOTH HURT!**)
+    - `long_seg0` (`n=563,779`, unbroken): `Stage1 = +0.0333%`, `Stage2(Top3) = +0.0429%`, `Stage2(Rand3) = +0.0212%` (**BOTH HURT!**)
+    - `long_seg1plus` (`n=1,191,006`, cold-start reset at 32k): `Stage1 = -0.0614%`, `Stage2(Top3) = -0.0855%`, **`Stage2(Rand3) = -0.1935%`** (**Random targets beat Top-3 by 2.3×!**)
+  - **Root Cause**: Upstream `sm130io` was trained with continuous **carried-state** (no mid-user resets). Our `train_tiny_io_writeback.py` sliced `chunk_reviews=4096` and `eval_chunk=32768` **without carried state**, so ~80% of training chunks had corrupted zero initial states (`state0=0` on mature cards). Both Stage 1 and Stage 2 learned a **generic cold-start state warmup patch** instead of true card-to-card memory — which hurt unbroken `seg0` histories (`+0.03–0.05%`) and helped only reset segments (`seg1+`), where random spraying (`Rand3`) patched more cold-started cards than Top-3 (`-0.1935%` vs `-0.0855%`).
+- **Critical Finding #2 — Stage 1 `-\log W` Bias & Stage 2 Gate Saturation / Sink-Card Collapse**:
+  - **Stage 1 Indexer (`EXP-004b`, `s_null=1.102`)** was selective (`same_day`: `63.7% → 80.1%`, `same_deck`: `72.7% → 81.1%`, **target $A$ was `Again`: `8.4% → 20.1%`, 2.4× enrichment!**, distance 1–16: `61.2%`), **BUT** 65-way Softmax pushed `s_{A,B} - s_null` down by `~log(W)`, leaving `g = sigmoid(s - s_null)` tiny (`median=0.007`, `Top-3 median=0.013`).
+  - **Stage 2 Indexer (`EXP-005`, `gate_reg=0.0`)** blew up `g` to the `4*tanh(s/4)` ceiling (`Top-3 median=0.912, p99=0.948`, `g_note=0.793 ≈ g_deck=0.809 ≈ g_diff_deck=0.813`), **erased the 2.4× `Again` selectivity** (`20.1% → 8.9%`), and collapsed onto sink cards (`67.9%` of target reviews got 0 writes, `7.8%` got `10–64` writes, `max=64`).
+- **Action Plan**:
+  1. Consult external reviewer CLI (`claude` / `dsh` / `codex`) for independent perspective on architecture & carried-state write-back design.
+  2. Eliminate the cold-start confound completely: implement Triton `wkv_forward_with_state` for true **carried-state full-history evaluation** (`EXP-006-BASE`) + train strictly on **unbroken zero-cold-start histories** (and/or carried-state TBPTT), fix Stage 1 (`v_null=0`, `W_out(bias=False)`, `s_null + log(valid_count)` Softmax bias compensation), and test wider windows (`W=64` vs `W=256`) + anti-sink / per-target-cap or regularizer on clean unbroken histories!
