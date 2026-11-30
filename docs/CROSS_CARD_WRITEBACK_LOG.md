@@ -99,3 +99,28 @@
   - Throughput: `117,384 raw rev/s` (`271.5 s` wall time).
 - **Fix applied after run**: Added explicit `sys.stdout.flush(); os._exit(0)` to avoid PyTorch `file_system` `torch_shm_manager` exit hang, plus held-out validation diagnostics (`null_alpha`, `recall_at_3`, `same_note_alpha`, `same_deck_only_alpha`, `diff_deck_alpha`) for Stage 1.
 - **Next Step**: Launch `EXP-004` — Stage 1 Dense Teacher + WriteIndexer warm-start on 2,000 `screen_train` users (1 epoch, `W=64`, `chunk_reviews=4096`, `batch_users=8`) and evaluate on `eval_464`.
+
+---
+
+## EXP-004 — Stage 1 Dense Teacher + WriteIndexer Warm-Start on 2,000 `screen_train` Users (2026-11-30)
+
+- **Commit**: `aadf4512` (`git_dirty: false`)
+- **Config**: Frozen `sm130io`, `Stage1DenseTeacher` (`d_attn=64`, 1 head, learnable `null` slot, zero-init `W_out`) + `WriteIndexer` (`hidden=64`, `4*tanh(s/4)` cap + `s_null`), `screen_train` (2,000 users, `chunk_reviews=4096`, `batch_users=8`, `W=64`, `lr=1e-3`, `lambda_idx=1.0`, `workers=12`, BF16).
+- **Training Stats**:
+  - `6,482` steps, `146,620,379` raw reviews, `909.5 s` (`161,214 raw rev/s` overall; peak `196,276 rev/s`, 5.6× speedup vs old loader).
+  - Final `s_null = 1.6097`.
+- **Held-Out 464-User Evaluation (`eval_chunk=32768`, `artifacts/cross-card-wb/exp004-stage1-2k/summary.json`)**:
+  - **Review-weighted Instant Binary LogLoss**: `0.280393` vs `0.280452` (**`-0.0210%`**, 95% CI `[-0.0435%, +0.0035%]`)
+  - **User-averaged Instant Binary LogLoss**: `0.274339` vs `0.274252` (**`+0.0318%`**, 95% CI `[+0.0215%, +0.0419%]`)
+  - **Review-weighted Instant 4-class CE**: `0.529616` vs `0.529640` (`-0.0046%`, 95% CI `[-0.0180%, +0.0087%]`)
+  - **User-averaged Within-User Instant AUC**: `0.844052` vs `0.844092` (`-0.000040`, 95% CI `[-0.000123, +0.000050]`)
+  - **Held-out Attention & Indexer Diagnostics**:
+    - `null_alpha = 0.6721` (67.2% null, 32.8% active window cards)
+    - `recall_at_3 = 0.5902` (Indexer recovers 59.0% of Teacher Top-3 on unseen users)
+    - Active attention breakdown: `same_note = 0.0562`, `same_deck_only = 0.1765`, `diff_deck = 0.0951`
+- **Critical Diagnosis (Why `rw_BCE` improved `-0.021%` while `ua_BCE` degraded `+0.032%`)**:
+  - **Heavy-User Tail Overfit Bug in Streaming Loader**: `est_steps` was `4,598`, but actual steps ran to `6,482` — the final **1,884 steps (~29% of training, right after LR decayed to 5e-5)** consisted exclusively of 1–2 user tail batches from the ~12 longest outlier users (e.g. step 6400 had `bce_base=0.087`, `same_note=0.0`), causing severe recency overfitting to extreme heavy users at the expense of typical/shorter users!
+- **Next Step**:
+  1. Run per-user delta diagnosis on `EXP-004` (`short` vs `long` users) to confirm the tail-overfit hypothesis;
+  2. Fix the streaming loader (sort shard users longest-first OR cap/round-robin drain so all 8 active slots stay filled and tail steps never overfit extreme outlier users, plus proper cosine LR over actual step count);
+  3. Launch `EXP-005` (Stage 2 Eager Write-Back with warm-started Indexer + fixed balanced loader) AND `EXP-004b` (fixed-loader Stage 1 re-check).
