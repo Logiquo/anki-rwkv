@@ -82,3 +82,20 @@
      - Stage 1: `83.3 ms/step` (`196,756 raw rev/s`), peak VRAM `2,087.2 MB`.
      - Stage 2 (`81,837` virtual edges): `378.7 ms/step` (`43,258 raw rev/s`), peak VRAM `3,058.1 MB`.
 - **Next Step**: Write `scripts/train_tiny_io_writeback.py` and run Baseline evaluation on the 464 fork-unseen validation users (`EXP-003`).
+
+---
+
+## EXP-003 — Baseline Evaluation of Frozen `sm130io` on 464 Unseen Users (2026-11-30)
+
+- **Commit**: `6d3b0cfb` (`git_dirty: false`)
+- **Dataset**: `data/anki-revlogs-10k` (copied 15 GB to native ext4 NVMe `data/anki-revlogs-10k-local` mid-run for faster multi-worker I/O).
+- **Config**: `sm130io` (`w64-c1-d2p1u1`, 185,057 params), `eval_464` (464 fork-unseen validation users from `artifacts/accuracy/tiers.json`), `eval_chunk=32768`, `dtype=bf16` (FP32 heads), `EXPERTIUM_END_TO_START=1`, `seed=2025`.
+- **Results** (`artifacts/cross-card-wb/exp003-base-464/summary.json`, `eval_eval_464.jsonl`):
+  - Total raw reviews: `31,869,859`; Total instant labels: `27,867,663`
+  - **Review-weighted Instant Binary LogLoss**: **`0.280452`**
+  - **User-averaged Instant Binary LogLoss**: **`0.274252`**
+  - **Review-weighted Instant 4-class CE**: **`0.529640`**
+  - **User-averaged Within-User Instant AUC**: **`0.844092`**
+  - Throughput: `117,384 raw rev/s` (`271.5 s` wall time).
+- **Fix applied after run**: Added explicit `sys.stdout.flush(); os._exit(0)` to avoid PyTorch `file_system` `torch_shm_manager` exit hang, plus held-out validation diagnostics (`null_alpha`, `recall_at_3`, `same_note_alpha`, `same_deck_only_alpha`, `diff_deck_alpha`) for Stage 1.
+- **Next Step**: Launch `EXP-004` — Stage 1 Dense Teacher + WriteIndexer warm-start on 2,000 `screen_train` users (1 epoch, `W=64`, `chunk_reviews=4096`, `batch_users=8`) and evaluate on `eval_464`.

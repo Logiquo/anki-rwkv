@@ -334,6 +334,10 @@ def evaluate_users(
             u_edges = 0
             u_gate_sum = 0.0
             u_null_sum = 0.0
+            u_r3_sum = 0.0
+            u_sn_sum = 0.0
+            u_sd_sum = 0.0
+            u_dd_sum = 0.0
             u_null_q = 0
             u_probs = []
             u_ys = []
@@ -349,8 +353,13 @@ def evaluate_users(
                     h_mod = h_canon.index_add(0, meta.s1_qry_canon, delta_h.to(h_canon.dtype))
                     p_logits = instant_head_logits(model, h_mod.view(batch.num_data, -1, model.d_model))
                     if diag:
-                        u_null_sum += diag["null_alpha"] * diag["n_valid_q"]
-                        u_null_q += diag["n_valid_q"]
+                        nq = diag["n_valid_q"]
+                        u_null_sum += diag["null_alpha"] * nq
+                        u_r3_sum += diag["recall_at_3"] * nq
+                        u_sn_sum += diag["same_note_alpha"] * nq
+                        u_sd_sum += diag["same_deck_only_alpha"] * nq
+                        u_dd_sum += diag["diff_deck_alpha"] * nq
+                        u_null_q += nq
                 elif mode == "stage2":
                     meta = meta_cpu.to("cuda", non_blocking=True)
                     h_pass1, _ = forward_variant_with_hidden(model, batch)
@@ -400,6 +409,11 @@ def evaluate_users(
             }
             if u_null_q > 0:
                 row["null_alpha"] = u_null_sum / u_null_q
+                row["recall_at_3"] = u_r3_sum / u_null_q
+                row["same_note_alpha"] = u_sn_sum / u_null_q
+                row["same_deck_only_alpha"] = u_sd_sum / u_null_q
+                row["diff_deck_alpha"] = u_dd_sum / u_null_q
+                row["n_valid_q"] = u_null_q
             rows.append(row)
 
             if (i + 1) % 100 == 0 or (i + 1) == len(eval_users):
@@ -417,6 +431,11 @@ def evaluate_users(
         for r in rows:
             f.write(json.dumps(r) + "\n")
     summary = summarize_per_user(rows)
+    if any("n_valid_q" in r for r in rows):
+        tot_vq = sum(r.get("n_valid_q", 0) for r in rows)
+        if tot_vq > 0:
+            for k in ("null_alpha", "recall_at_3", "same_note_alpha", "same_deck_only_alpha", "diff_deck_alpha"):
+                summary[k] = sum(r.get(k, 0.0) * r.get("n_valid_q", 0) for r in rows) / tot_vq
     summary["elapsed_seconds"] = time.perf_counter() - t0
     summary["raw_reviews_total"] = tot_raw
     summary["raw_reviews_per_sec"] = tot_raw / max(summary["elapsed_seconds"], 1e-6)
@@ -820,6 +839,9 @@ def main():
         run_stage1(args, pools)
     elif args.mode == "stage2":
         run_stage2(args, pools)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":
