@@ -124,3 +124,23 @@
   1. Run per-user delta diagnosis on `EXP-004` (`short` vs `long` users) to confirm the tail-overfit hypothesis;
   2. Fix the streaming loader (sort shard users longest-first OR cap/round-robin drain so all 8 active slots stay filled and tail steps never overfit extreme outlier users, plus proper cosine LR over actual step count);
   3. Launch `EXP-005` (Stage 2 Eager Write-Back with warm-started Indexer + fixed balanced loader) AND `EXP-004b` (fixed-loader Stage 1 re-check).
+
+---
+
+## EXP-004b — Balanced Stage 1 (`--max-chunks-per-user 16`, Eliminated Tail Overfit) (2026-11-30)
+
+- **Commit**: `272ffb20` (`git_dirty: false`)
+- **Change vs `EXP-004`**: Capped training chunks at `--max-chunks-per-user 16` (up to 65,536 rev/user/epoch) and stopped worker tail drain below `batch_users // 2`, eliminating the 1,884-step giant-user tail overfit.
+- **Training Stats**: `2,291` steps, `70,732,761` raw reviews, `414.6 s` (`170,616 raw rev/s`), final `s_null = 1.1011`.
+- **Held-Out 464-User Evaluation (`artifacts/cross-card-wb/exp004b-stage1-balanced/summary.json`, paired vs `EXP-003`)**:
+  - **Review-weighted Instant Binary LogLoss**: `0.280332` vs `0.280452` (**`-0.0428%`**, 95% CI **`[-0.0606%, -0.0249%]`** — statistically significant, >2× larger gain than `EXP-004`!)
+  - **User-averaged Instant Binary LogLoss**: `0.274251` vs `0.274252` (**`-0.0004%`**, 95% CI `[-0.0071%, +0.0062%]`, fixed the `+0.0318%` degradation!)
+  - **Review-weighted Instant 4-class CE**: `0.529494` vs `0.529640` (**`-0.0276%`**, 95% CI **`[-0.0382%, -0.0170%]`** — statistically significant!)
+  - **User-averaged Within-User Instant AUC**: `0.844150` vs `0.844092` (**`+0.000058`**, 95% CI **`[+0.000004, +0.000126]`** — statistically significant!)
+  - **Length-Stratified Breakdown (`eval_464`, 222/464 users improved)**:
+    - Shortest 150 (`3.7k–16.6k` rev): `rw_BCE +0.0296%`, `ua_BCE +0.0207%`
+    - Middle 164 (`16.6k–52.2k` rev): `rw_BCE +0.0060%`, `ua_BCE +0.0057%`
+    - Longest 150 (`52.2k–860.5k` rev): **`rw_BCE -0.0558%`**, **`ua_BCE -0.0365%`** (consistent with parent-state flushing hitting heavy users hardest, plus possible minor global calibration shift via non-zero `v_null` + `W_out.bias` — note for Stage 1 v2: enforce `v_null=0, bias=False`).
+  - **Held-out Attention & Indexer Diagnostics**:
+    - `null_alpha = 0.6984`, **`recall_at_3 = 0.6350`** (+4.5 pts vs `EXP-004`), `same_note = 0.0542`, `same_deck_only = 0.1619`, `diff_deck = 0.0854`.
+- **Next Step**: Profile Stage 2 GPU overhead briefly (check for compute-equivalent speedups), then launch `EXP-005` — Stage 2a Push Eager Write-Back initialized from `exp004b-stage1-balanced/stage1.pth`.
