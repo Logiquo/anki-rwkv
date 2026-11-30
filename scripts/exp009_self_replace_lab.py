@@ -1269,6 +1269,17 @@ def main():
                             f"lr_t={lr_t:.1e} lr_n={lr_n:.1e}] CE={ce_avg:.4f} diag={last_diag}",
                             flush=True,
                         )
+                        if tot_u % 1000 == 0 and tot_u < total_users:
+                            torch.save(
+                                {
+                                    "arm": args.arm,
+                                    "tot_u": tot_u,
+                                    "master": master.state_dict(),
+                                    "extra_mod": extra_mod.state_dict() if extra_mod is not None else None,
+                                    "args": vars(args),
+                                },
+                                out_dir / f"{args.arm}_s{args.seed}_latest.pth",
+                            )
 
             if acc_cnt > 0:
                 lr_n, lr_h, lr_t = _lr_schedule(is_b, step_in_phase)
