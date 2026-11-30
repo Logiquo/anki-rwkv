@@ -465,3 +465,12 @@
       - **vs Unfrozen `arm0_ctl` (s2025)**: **`rw_BCE = -0.0550% CI [-0.0685, -0.0417]`**, **`ua_BCE = -0.0508%`**, **`rw_CE = -0.0527%`**, `AUC = +0.00019`, **`wins = 352/464 (75.9%)`**, **`gap_4096p = -0.099%`**!
   - **Head-to-Head `arm1_v2_card_and_note` vs `arm1_v2_unrolled` (card-only, `k4`, paired bootstrap)**:
     - `rw_BCE = -0.0020% CI [-0.0045, +0.0006]`, `ua_BCE = -0.0021%`, `rw_CE = -0.0003%`, `AUC = +0.00002`, `wins = 259/464 (55.8%)`, **`gap_4096p = -0.0076%`** — clean, consistent modest bonus from adding `note:0` top-down self-replace on top of `card:0` at `+0 B` extra state!
+- **`arm1_v2_plus_xcard` (seed 2025, EXP-009c Definitive Unconfounded Stage-2 Closure: clean sparse `B → A` write-only push `w=1, a=0, kd=0, top-2 from W=64, cap <= 4` stacked unfrozen on `arm1_v2_unrolled`)**:
+  - Train: `73.7k rev/s`, 1,250 steps, `a_self` climbed `0.0256 → 0.0454`, `g_xc` hovered `0.023–0.053`.
+  - **100% Unbroken `eval_464` (`k4`, `0.275128`, identical to `main_k3` `0.275128`)**:
+    - **vs Frozen Base**: `rw_BCE = -0.0698% CI [-0.0868, -0.0502]`, `ua_BCE = -0.0781%`, `rw_CE = -0.0641%`, `AUC = +0.00026`, `wins = 378/464 (81.5%)`.
+    - **vs Unfrozen `arm0_ctl` (s2025)**: `rw_BCE = -0.0550% CI [-0.0685, -0.0412]`, `ua_BCE = -0.0493%`, `rw_CE = -0.0530%`, `AUC = +0.00018`, `wins = 340/464 (73.3%)`.
+  - **Head-to-Head Closure Comparisons (`k4`, paired bootstrap)**:
+    - **vs `arm1_v2_unrolled` (card-only)**: `rw_BCE = -0.0020% CI [-0.0068, +0.0011]`, `ua_BCE = -0.0006%`, `rw_CE = -0.0006%`, `wins = 243/464 (52.4%)` — **FAILS** pre-registered `-0.003%` and CI-excludes-0 kill rule!
+    - **vs `arm1_v2_card_and_note` (dual-stream `+0 B`, ZERO cross-card indexing)**: **`rw_BCE = -0.0000% CI [-0.0061, +0.0040]`**, `ua_BCE = +0.0015%`, `wins = 206/464 (44.4% — loses majority of users!)`.
+  - **Formal Closure Verdict on Cross-Card `B → A` Push**: Definitively closed & superseded! Both frozen (`EXP-007b`: `-0.0011%`) and unfrozen stacked on top of `arm1_v2` (`EXP-009c`: `-0.0020%` ns vs card-only, `0.0000%` vs `card+note`), sparse cross-card `B → A` push adds no significant gain beyond `+0 B` private Top-Down Self-Replace (`card:0 + note:0`).
