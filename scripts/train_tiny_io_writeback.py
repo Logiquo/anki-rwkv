@@ -125,7 +125,8 @@ def _streaming_train_worker(worker_id, user_shard, chunk_reviews, batch_users, W
     try:
         _refill()
         batch_idx = 0
-        while active and not stop_event.is_set():
+        min_active = max(1, batch_users // 2)
+        while len(active) >= min_active and not stop_event.is_set():
             samples = []
             raw_reviews = 0
             next_active = []
