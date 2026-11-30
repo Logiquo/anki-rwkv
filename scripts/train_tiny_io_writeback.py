@@ -38,6 +38,7 @@ import numpy as np
 from sklearn.metrics import roc_auc_score
 import torch
 import torch.nn.functional as F
+torch.multiprocessing.set_sharing_strategy("file_system")
 
 from expertium import variants
 from rwkv.data_processing import create_sample, get_rwkv_data
@@ -94,6 +95,8 @@ def load_sm130io(ckpt_path: Path, device="cuda", dtype=torch.bfloat16):
 def _worker_prepare_train_batch(job):
     """Build one training batch of `B` user chunks on CPU worker."""
     os.environ["EXPERTIUM_END_TO_START"] = "1"
+    torch.multiprocessing.set_sharing_strategy("file_system")
+    torch.set_num_threads(1)
     user_slices, W, seed, dtype_str, exclude_same_note = job
     dtype = torch.bfloat16 if dtype_str == "bf16" else torch.float32
     samples = []
@@ -115,6 +118,8 @@ def _worker_prepare_train_batch(job):
 def _worker_prepare_eval_user(job):
     """Build all segments for one held-out evaluation user on CPU worker."""
     os.environ["EXPERTIUM_END_TO_START"] = "1"
+    torch.multiprocessing.set_sharing_strategy("file_system")
+    torch.set_num_threads(1)
     uid, eval_chunk, W, seed, dtype_str, exclude_same_note, need_meta = job
     dtype = torch.bfloat16 if dtype_str == "bf16" else torch.float32
     df = get_rwkv_data(DATA_PATH, uid)
