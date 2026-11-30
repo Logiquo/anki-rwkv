@@ -528,3 +528,37 @@
     - `k1` (0 writes): `rw_BCE = 0.275300` (`+0.0200%` WORSE than 5k CTL, `wins = 33.6%`) — gross top-down self-replace effect (`k1 → k4`) = **`-0.1272%`**!
     - **`k4`**: `rw_BCE = 0.274949`, **vs Frozen `sm130io`: `-0.1345% CI [-0.1565, -0.1121]`** (`wins = 409/464 = 88.1%`); **vs 5k CTL: `-0.1072% CI [-0.1256, -0.0905]`** (`ua_BCE -0.0919%`, `rw_CE -0.1001%`, `AUC +0.00040`, `wins = 381/464 = 82.1%`, **`gap_4096p = -0.1832%`**).
   - **Scaling Law**: Going from `2,000u` (`lr_trunk=7e-5`) to `5,000u` (`lr_trunk=1.4e-4`) nearly **DOUBLED** the net gain over strictly matched unfrozen control: **`-0.0550% → -0.1070%` (`1.95×` from `2.5×` users!)**, with **ZERO overfitting** (`eval_464 -0.1072%` == `fresh_268 -0.1066%` == `eval_732 -0.1070%`!), still at **`+0 B/card + 0 B/note`**!
+
+---
+
+## EXP-010-AUDIT: Ultimate Deployment Verification — Causality, Exact FP32 Online Sequential Parity, and Full 732-User (`42.73M` Labels) Shipped Anki Rust §8.4 Per-Row `s8` Quantization
+
+- **Model Audited**: `EXP-010` 5,000u `+0 B` dual-stream champion `arm1_v2_card_and_note` (`185,057` trunk + `85,136` dual `SelfReplaceWriterV2` = `270,193` params, `0 B` extra state per card/note) vs strictly matched 5,000u `arm0_ctl` (`185,057` params).
+- **Part 1 — Strict Causality & Exact FP32 Online Sequential 1-Row-at-a-Time RNN Parity** (`scripts/verify_exp010_deploy_audit.py`, commit `79524be7`, artifact `artifacts/cross-card-wb/exp010-scale5k/verify_exp010_deploy_audit.json`):
+  - **Strict Causality** (3 fresh unseen `eval_732` users, `K=1..4`):
+    - Half-sequence prefix invariance (`orig[:half]` vs `mutated[:half]`): **`0.000e+00`** (exact bit-for-bit zero leakage).
+    - Same-review `answer -> query` invariance (perturbing current answer row leaves current query logits unchanged): **`0.000e+00`**.
+  - **Exact FP32 Online Sequential 1-Row-at-a-Time Dual-Stream RNN Parity** (unseen `uid=44`, stepping strictly 1 review at a time with real live `card:0` and `note:0` WKV states updated post-`user:0` with zero Picard approximation):
+    - `g=0 Online vs Parallel k1`: `max_diff = 9.060e-06`, `mean_diff = 6.630e-07`.
+    - **`g=on Online vs Parallel k4`**: **`max_diff = 6.199e-06`, `mean_diff = 7.487e-07`** — exact FP32 machine-precision equivalence between training-time Picard `k4` and real online single-step Anki deployment!
+  - **Diagnostic Note on Coarse Per-Tensor `s8` Bug in Initial Audit**: Part 3 of `verify_exp010_deploy_audit.py` initially quantized each entity state matrix with a single coarse scalar across the entire `4×16×16` tensor (`dim=[1,2,3]`), which degraded even stock `arm0_ctl` by **`+0.2043%`** (`0.263362 -> 0.263900`). Auditing `docs/SMALL_MODEL_INTEGRATION.md §8.4` (`precision.rs: encode_matrix`) confirmed that shipped Anki Rust `s8` is actually **per-row of `K=16`** (`20 B/row`: 16× `i8` + 1× `f32` scale `max(|row|)/127`, `round_half_even`), applied to BOTH `card:0` and `note:0`!
+- **Part 2 — Exact Shipped Anki Rust §8.4 Per-Row `s8` Quantization Across ALL 732 Unseen Whole-History Users (`42,731,403` Labels)** (`scripts/eval_exp010_full732_s8.py`, commits `6680c00a` / `47f150d8`, artifact `artifacts/cross-card-wb/exp010-scale5k/summary_full732_s8row.json`):
+  - **Kernel Verification (Pure-Triton `_wkv_forward_s8_kernel` with IEEE `tl.div_rn` + `rint`, quantizing BOTH `card:0` and `note:0` per `K=16` row after every review update)**:
+    - Synthetic per-row `s8` Triton kernel vs PyTorch `torch.round` reference: `mean_diff = 2.874e-08` (`max_diff = 3.654e-04`, single 1-ULP half-way tie).
+    - Real unseen `uid=44` FP32 1-row-at-a-time online sequential per-row `s8` vs Triton `k4`: `mean_diff = 1.574e-05`, `max_diff = 8.101e-04`.
+    - Throughput across all 732 full unbroken histories (`42.73M` labels, RX 7900 XTX): `arm0_ctl_s8 = 127,833 rev/s`, `champ_k4_s8 = 109,174 rev/s`.
+  - **ALL 732 Unseen Users (`eval_732`, `42,731,403` Instant labels, 100% Unbroken)**:
+    - `ctl_s8 vs ctl_fp32`: `rw_BCE = +0.0010% CI [-0.0001, +0.0019]` (`0.280495 -> 0.280497`).
+    - `champ_s8 vs champ_fp32`: **`rw_BCE = +0.0007% CI [+0.0000, +0.0013]`** (`0.280194 -> 0.280196`) — champion is MORE `s8`-robust than stock control!
+    - **`s8 champ vs s8 ctl`**: **`rw_BCE = -0.1074% CI [-0.1248, -0.0920]`**, **`ua_BCE = -0.0976%`**, **`rw_CE = -0.1007%`**, **`AUC = +0.00046`**, **`wins = 607/732 (82.9%)`**, **`RETENTION = 100.3%`**!
+    - Long-gap curve (`s8 champ vs s8 ctl`): `gap_1_15: -0.0235%`, `gap_16_63: -0.0519%`, `gap_64_511: -0.0941%`, **`gap_512_4095: -0.1336%`**, **`gap_4096p: -0.1859%`**!
+    - `s8 champ vs base_fp32`: **`rw_BCE = -0.1318% CI [-0.1507, -0.1142]`**, `ua_BCE = -0.1438%`, `rw_CE = -0.1191%`, `AUC = +0.00060`, **`wins = 647/732 (88.4%)`**.
+  - **`eval_464` (`27,867,663` labels)**:
+    - `s8 champ vs s8 ctl`: **`rw_BCE = -0.1074% CI [-0.1257, -0.0904]`**, `ua_BCE = -0.0925%`, `rw_CE = -0.1002%`, `AUC = +0.00039`, `wins = 379/464 (81.7%)`, **`RETENTION = 100.1%`**, `gap_4096p = -0.1834%`.
+    - `s8 champ vs base_fp32`: **`-0.1338% CI [-0.1559, -0.1117]`**, `wins = 413/464 (89.0%)`.
+  - **COMPLETELY FRESH `fresh_268` (`eval_732 \ eval_464`, `14,863,740` labels NEVER touched in `EXP-000..009`)**:
+    - `ctl_s8 vs ctl_fp32`: `+0.0012% CI [+0.0002, +0.0022]`; `champ_s8 vs champ_fp32`: `+0.0006% CI [-0.0006, +0.0015]`.
+    - **`s8 champ vs s8 ctl`**: **`rw_BCE = -0.1073% CI [-0.1418, -0.0792]`**, **`ua_BCE = -0.1066%`**, **`rw_CE = -0.1015%`**, **`AUC = +0.00058`**, **`wins = 228/268 (85.1%)`**, **`RETENTION = 100.6%`**, **`gap_4096p = -0.1906%`**!
+    - `s8 champ vs base_fp32`: **`-0.1282% CI [-0.1647, -0.0990]`**, `wins = 234/268 (87.3%)`.
+  - **Deployment Verdict**: Under exact shipped Anki Rust §8.4 per-row `s8` state quantization on BOTH `card:0` and `note:0`, our **`+0 B/card + 0 B/note`** dual-stream Top-Down Self-Replace champion retains **`100.3%`** of its FP32 gain across all 732 unseen whole-history users (`42.73M` labels) and **`100.6%`** on the untouched `fresh_268` test cohort, with zero causality leakage (`0.000e+00`) and exact FP32 online single-step RNN parity (`7.49e-07`).
+
