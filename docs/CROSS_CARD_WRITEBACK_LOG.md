@@ -62,3 +62,23 @@
       - Real reviews $t'_A$ always time-shift from the previous real review $t_A$ (virtual steps never overwrite `last_x`).
     - Every Push write-back event $(B_i \to A)$ occupies its own compact virtual event step inserted chronologically into card $A$'s `card_id` sequence; only the 1 `card_id` layer expands, while downstream 5 layers (`deck:0, note:0, preset:0, user:0, deck:1`) stay $1\times T$.
 - **Next Step**: Execute Step-by-Step experimental plan (Step 1: unit tests for exact $g=0$ identity & zero future leakage → Step 2: baseline scoring on held-out 464/732 pool → Step 3: Stage 1 Dense Teacher + Indexer warm-start → Step 4: Stage 2 Eager Push Write-Back + matched controls & ablations).
+
+---
+
+## EXP-002 — Implementation & 5-Point Mathematical/Parity Gate Passed (2026-11-30)
+
+- **Added Files**:
+  - `rwkv/model/cross_card_writeback.py`: `WriteBackBatchMeta`, `build_writeback_meta`, `WriteIndexer` (factored `W_A + W_B + W_mul + W_meta`, `4*tanh(s/4)` soft cap + `s_null`), `Stage1DenseTeacher` (zero-init `W_out`, causal window + `null` slot, Logit-KL), `WriteGenerator` (exact linear-in-$g$ WKV gate parameterization keeping `w_BTHK` strictly FP32), `select_push_edges` (Top-K + uniform without-replacement exploration), `run_interleaved_wkv_buckets` (vectorized GPU sort & bucketed Triton WKV), `forward_variant_with_eager_writeback`, `online_eager_writeback_card_step`.
+  - `scripts/check_cross_card_writeback.py`: 5-point gate script.
+- **Exact Gate Results (AMD RX 7900 XTX, `sm130io`, `W=64`, `K_top=3`, `K_rand=2`, `EXPERTIUM_END_TO_START=1`, `RWKV_NO_JIT=1`)**:
+  1. **Causality & Symmetry**: PASS (`Q=1,530`, `M=2,048`, `|S1 pairs|=43,634`, `|S2 pairs|=74,004`, `missing=0`; zero self-edges, zero duplicate cards per Push window, zero `is_query=1` sources, zero `m_B >= m'_A` leaks).
+  2. **Exact $g=0$ Identity (FP32 GPU, 10,192 virtual edges)**: PASS (`max_logit_diff = 0.00e+00`, `CE_diff = 0.00e+00`, `BCE_diff = 0.00e+00`).
+  3. **Gradient Flow & Exploration**: PASS
+     - Stage 1: `base_CE = 0.535465 == init_CE = 0.535465`, `W_out_gnorm = 3.73e-3`, `idx_gnorm = 3.25e-1`.
+     - Stage 2 (Top3+Rand2): `init_CE = 0.535236` (`delta = -0.00023`), `idx_gnorm = 8.42e-4`, `s_null_gnorm = 1.42e-5`, `W_v_gnorm = 6.53e-3`.
+     - Stage 2 (Rand2-only): `idx_gnorm = 1.04e-3` (exploration gradients alive).
+  4. **Online Single-Card RNN Parity (3,044 virtual edges)**: PASS (`max_diff = 2.38e-7` between step-by-step `online_eager_writeback_card_step` and parallel Pass 2 `run_interleaved_wkv_buckets`).
+  5. **BF16 Throughput & VRAM (4 users × 4,096 = 16,384 raw rev, 30,070 total rows)**:
+     - Stage 1: `83.3 ms/step` (`196,756 raw rev/s`), peak VRAM `2,087.2 MB`.
+     - Stage 2 (`81,837` virtual edges): `378.7 ms/step` (`43,258 raw rev/s`), peak VRAM `3,058.1 MB`.
+- **Next Step**: Write `scripts/train_tiny_io_writeback.py` and run Baseline evaluation on the 464 fork-unseen validation users (`EXP-003`).
