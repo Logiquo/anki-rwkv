@@ -35,6 +35,7 @@ import time
 
 os.environ["EXPERTIUM_END_TO_START"] = "1"
 os.environ["RWKV_NO_JIT"] = "1"
+os.environ.setdefault("PYTORCH_HIP_ALLOC_CONF", "expandable_segments:True")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -288,13 +289,14 @@ def forward_arm_exact_rust(
         def _to_real(sp, fill=0.0):
             flat = torch.cat(sp, 0)
             cb = torch.full((n_canon, H, K_dim), fill, dtype=flat.dtype, device=device)
-            return cb.index_copy(0, ft[stream_idx], flat.index_select(0, fp[stream_idx]))
+            cb.index_copy_(0, ft[stream_idx], flat.index_select(0, fp[stream_idx]))
+            return cb
 
         real_r, real_k, real_v = _to_real(r_sp), _to_real(k_sp), _to_real(v_sp)
         real_w, real_a, real_kd = _to_real(w_sp, 1.0), _to_real(a_sp), _to_real(kd_sp)
-        real_skip = torch.ones(n_canon, dtype=torch.bool, device=device).index_copy(
-            0, ft[stream_idx], torch.cat(sk_sp, 0).index_select(0, fp[stream_idx])
-        )
+        real_skip = torch.ones(n_canon, dtype=torch.bool, device=device)
+        real_skip.index_copy_(0, ft[stream_idx], torch.cat(sk_sp, 0).index_select(0, fp[stream_idx]))
+        del r_sp, k_sp, v_sp, w_sp, a_sp, kd_sp, sk_sp
         if writes is None:
             vr = vk = vv = vw = va = vkd = empty_f
             vuid = vtk = empty_i
@@ -307,7 +309,9 @@ def forward_arm_exact_rust(
             vr, vk, vv, vw, va, vkd, vuid, vtk,
             num_entities=num_ent, max_time_key=max_tkey, quantize_s8=quantize_s8,
         )
+        del real_r, real_k, real_v, real_w, real_a, real_kd, real_skip
         bkt_wkv = real_wkv_out.index_select(0, fg[stream_idx]).split(fs[stream_idx])
+        del real_wkv_out
         outs = []
         cm_stripped = getattr(block, "cmix_stripped", False)
         for (x_in, rb, kb, vb, gb, ts_bt, L), wsp in zip(pre_cache, bkt_wkv):
@@ -317,7 +321,9 @@ def forward_arm_exact_rust(
             else:
                 x_out = _channel_mixer_rust(block.channel_mixer, x_tm, ts_bt, fp16_shift=fp16_shift)
             outs.append(x_out.reshape(-1, D))
-        return x_in_canon.index_copy(0, ft[stream_idx], torch.cat(outs, 0).index_select(0, fp[stream_idx]))
+        out_canon = x_in_canon.clone()
+        out_canon.index_copy_(0, ft[stream_idx], torch.cat(outs, 0).index_select(0, fp[stream_idx]))
+        return out_canon
 
     def _one_pass(prev_st, need_final: bool):
         x = model.features2card(batch_start)
@@ -337,8 +343,10 @@ def forward_arm_exact_rust(
             blk = getattr(getattr(model.rwkv_modules, str(i)).blocks, str(layer))
             if step_idx == 0:
                 x = _run_layer0_rust(blk, x, 0, real_card_uid, meta_gpu["n_cards"], c_writes)
+                c_writes = None
             elif step_idx == 2:
                 x = _run_layer0_rust(blk, x, 2, real_note_uid, meta_gpu["n_notes"], n_writes)
+                n_writes = None
             else:
                 outs = []
                 for s, xs in enumerate(x.index_select(0, fg[i]).split(fs[i])):
@@ -795,6 +803,8 @@ def main():
 
                     tot_raw += meta["n_raw"]
                     del b_gpu, m_gpu, smaps
+                    if meta["n_rows"] > 150_000:
+                        torch.cuda.empty_cache()
                     if idx % 50 == 0 or idx == len(todo_uids):
                         dt = time.perf_counter() - t0
                         c0 = sum(r["bce_sum"] for r in records["ctl_w8_s8"].values()) / max(1, sum(r["n_labels"] for r in records["ctl_w8_s8"].values()))

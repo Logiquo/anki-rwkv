@@ -184,6 +184,7 @@ def run_interleaved_wkv_buckets_s8(
     s_kd = all_kd.index_select(0, order)
     s_skip = all_skip.index_select(0, order)
     s_qmask = all_qmask.index_select(0, order)
+    del all_r, all_k, all_v, all_w, all_a, all_kd, all_skip, all_qmask, all_uid, all_tkey, sort_key
 
     counts = torch.bincount(s_uid, minlength=num_entities)
     starts = counts.cumsum(0) - counts
@@ -216,7 +217,7 @@ def run_interleaved_wkv_buckets_s8(
 
         def _pack(src_ev, fill_val=0.0):
             buf = torch.full((B_bkt * L_bkt, H, K), fill_val, dtype=src_ev.dtype, device=device)
-            buf = buf.index_copy(0, flat_dst, src_ev.index_select(0, ev_idx))
+            buf.index_copy_(0, flat_dst, src_ev.index_select(0, ev_idx))
             return buf.view(B_bkt, L_bkt, H, K)
 
         b_r = _pack(s_r, 0.0)
@@ -226,12 +227,15 @@ def run_interleaved_wkv_buckets_s8(
         b_a = _pack(s_a, 0.0)
         b_kd = _pack(s_kd, 0.0)
         b_skip = torch.ones(B_bkt * L_bkt, dtype=torch.bool, device=device)
-        b_skip = b_skip.index_copy(0, flat_dst, s_skip.index_select(0, ev_idx)).view(B_bkt, L_bkt)
+        b_skip.index_copy_(0, flat_dst, s_skip.index_select(0, ev_idx))
+        b_skip = b_skip.view(B_bkt, L_bkt)
         b_qm = torch.zeros(B_bkt * L_bkt, dtype=torch.bool, device=device)
-        b_qm = b_qm.index_copy(0, flat_dst, s_qmask.index_select(0, ev_idx)).view(B_bkt, L_bkt)
+        b_qm.index_copy_(0, flat_dst, s_qmask.index_select(0, ev_idx))
+        b_qm = b_qm.view(B_bkt, L_bkt)
 
         b_out = wkv_forward_s8(b_r, b_k, b_v, b_w, b_a, b_kd, b_skip, b_qm)
-        out_sorted = out_sorted.index_copy(0, ev_idx, b_out.reshape(B_bkt * L_bkt, H, K).index_select(0, flat_dst))
+        out_sorted.index_copy_(0, ev_idx, b_out.reshape(B_bkt * L_bkt, H, K).index_select(0, flat_dst))
+        del b_r, b_k, b_v, b_w, b_a, b_kd, b_skip, b_qm, b_out, ev_local_b, ev_idx, flat_dst
 
     inv_order = torch.empty_like(order)
     inv_order.scatter_(0, order, torch.arange(N_all, device=device))
