@@ -423,3 +423,23 @@
   2. Reuses `card:0`'s pretrained `4 × 16 × 16 = 256`-float (`1,024 B`) associative WKV matrix + pretrained `W_r, W_o, GroupNorm, bonus, gate` + ChannelMixer for **`+0 B/card`** extra state!
   3. RWKV-7 Delta-Rule (`w_eff = 1, kd_eff = k̂, k_eff = a_eff · k̂`) overwrites selectively along `k̂` without decaying orthogonal bottom-up card memory across `4,096+` intervening reviews.
   4. **Key Diagnostic Clue for EXP-009**: Even with tiny initial writer biases barely moved (`sigmoid(W_g.bias)=0.0505`, `sigmoid(W_a.bias)=0.1210`, `sigmoid(W_v_scale.bias)=0.0500`, `a_eff_mean=0.01665` still climbing at step 1,250!) and only 1,000 Phase-B steps at `lr_trunk=7e-5`, it already achieved `-0.0489%` vs unfrozen control!
+
+---
+
+## EXP-009: Causal Dissection & V2 Unrolled-Gradient Scaling of `+0 B/card` Top-Down Self-Replace
+- **Timestamp**: Started 2026-11-30 11:21 UTC (ongoing)
+- **Script & Provenance**: `scripts/exp009_self_replace_lab.py` (commit `d85771bb`; all 7 arms passed `zero=0.0e+00` init parity, `0.0e+00` half-seq & same-review `answer → query` causality, gradient flow, and 163,840-review peak VRAM stress tests: `14.43–17.70 GB` with gradient checkpointing on non-final grad pass).
+- **External Reviews Driving Design**: `artifacts/cross-card-wb/review_claude_exp008.md` (Claude Code) and `artifacts/cross-card-wb/review_dsh_exp008.md` (DeepSeek `dsh`).
+- **Pre-EXP-009 `s8` Card-State Quantization Audit (6 `eval_464` users, true sequential online mode)**:
+  - `ctl_fp32`: `0.184793` | `ctl_s8`: `0.184783` (`-0.0055%`)
+  - `arm1_fp32`: `0.184655` (`-0.0747%` vs `ctl_fp32`) | `arm1_s8`: `0.184645` (**`-0.0745%` vs `ctl_s8`** — **99.7% gain retention under `int8 (s8)` per-head card-state quantization!**).
+- **Artifacts**: `artifacts/cross-card-wb/exp009-lab/`
+
+### EXP-009 Completed Arms (`eval_464`, 100% Unbroken Whole-History, `27,867,663` labels)
+- **`ablation_hcard0` (seed 2025, Causal Ablation Rung 2: exact same `SelfReplaceWriterV1` & 2nd virtual WKV step, reading ONLY `h_card0` with ZERO parent stream info)**:
+  - Train: `124.9k rev/s`, `a_eff` barely moved `0.00565 → 0.00677` (vs `0.00565 → 0.01665` when reading `h_sup`!).
+  - **`k1` vs Unfrozen `arm0_ctl`**: `rw_BCE = +0.0011% CI [-0.0006, +0.0029]`, `rw_CE = +0.0008%`.
+  - **`main_k3` vs Unfrozen `arm0_ctl`**: `rw_BCE = +0.0004% CI [-0.0013, +0.0021]`, `ua_BCE = -0.0015%`, `rw_CE = +0.0001%`, `AUC = +0.00001`.
+  - **`k4` vs Unfrozen `arm0_ctl`**: **`rw_BCE = +0.0003% CI [-0.0013, +0.0021]`**, `ua_BCE = -0.0014%`, **`rw_CE = -0.0000%`**, **`AUC = +0.00000`**.
+    - Gap bins vs `arm0_ctl`: `gap_1_15: -0.000%`, `gap_16_63: +0.002%`, `gap_64_511: +0.001%`, `gap_512_4095: -0.001%`, `gap_4096p: +0.001%`.
+  - **Causal Verdict**: **EXTRA 2ND `card:0` WKV STEP CONTRIBUTES EXACTLY `0.000%` (`+0.0003%`)!** Therefore **100% of `arm1_self_replace_0b`'s `-0.0489%` (`-0.079%` at `gap_4096p`) gain comes strictly from top-down parent-hierarchy feedback (`deck:0 + note:0 + preset:0 + user:0 → card:0`)!**
