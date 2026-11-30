@@ -621,6 +621,13 @@
   - **Two Major Takeaways from `EXP-011`**:
     1. **4.6× Writer Compression Works (`18.4k` vs `85.1k` params)**: Our tiny `SharedBottleneckMultiStreamWriter` (`B=24`, only `18,424` params) delivers **`-0.0481%`** (`75.0%` user wins) over `d1_ctl` — nearly matching the full `85k`-param 2k gain (`-0.0550%`) at `4.6×` fewer parameters!
     2. **Warm-Start Surgery Cannot Overcome Dropping Pretrained `deck:1` in 2,000u**: Even with `-0.0481%` self-replace recovery, warm-start 5-layer remains `+0.347%` behind pretrained 6-layer `sm130io`. Next: (a) test `d2_cn_shared32` (`17.6k` writer on 6L, `WB05`), and (b) run **true unconfounded FROM-SCRATCH `EXP-012`** (`d2_ctl` vs `d1_ctl` vs 5-layer Self-Replace using upstream hybrid `Muon + AdamW` + WSD `one_minus_sin`) to measure the true intrinsic gap of removing `deck:1` without warm-start surgery bias!
+- **Arm 11c — `d2_cn_shared32` (6-Layer Warm-Start + Compressed `B=32` Shared-Bottleneck `card:0 + note:0`, `185,057 + 17,648 = 202,705` params — `4.82×` SMALLER writer than `85,136`, exact `EXP-009` LRs `lr_head=2.5e-4, lr_trunk=7e-5`, `1,638.3 s` @ `75.3k rev/s`, `WB05` test)**:
+  - Trained gates: `a_card = 0.0258`, `a_note = 0.0103`.
+  - **100% Unbroken `eval_464` (`27,867,663` labels)**: `main_k3 = 0.275154`, **`k4 = 0.275154`** (6-decimal convergence!).
+    - **vs Frozen 6L `sm130io`**: **`rw_BCE = -0.0600% CI [-0.0748, -0.0437]`**, `ua_BCE = -0.0695%`, `rw_CE = -0.0551%`, `AUC = +0.00027`, `wins = 378/464 (81.5%)`.
+    - **vs Matched Unfrozen 6L `arm0_ctl` (s2025)**: **`rw_BCE = -0.0453% CI [-0.0571, -0.0344]`**, `ua_BCE = -0.0406%`, `rw_CE = -0.0439%`, **`AUC = +0.00019`**, **`wins = 346/464 (74.6%)`**, **`gap_4096p = -0.0855%`**!
+  - **`WB05` Compression Verdict**: Cutting writer parameters by **`4.82×` (`85,136 → 17,648`, `+9.5%` weights instead of `+46.0%`)** retains **`82.4%`** of the full 2k `rw_BCE` gain (`-0.0453%` vs `-0.0550%`) and **`100%`** of its `AUC` gain (`+0.00019` vs `+0.00019`) — confirming the gain is NOT an `+85k` capacity artifact and offering an ultra-compact `+17.6 KB` int8 shipping option!
+
 
 
 
