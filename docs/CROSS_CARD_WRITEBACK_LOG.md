@@ -212,3 +212,54 @@
   4. `meanpool_w64` (uniform average over consolidation window — tests selection vs session stats)
   5. `retrieval_w64` ($[\max(t_A+1, t'_A-64), t'_A-1]$ — recency / parent-capacity control)
   6. `shuffled_b_w64` (wrong-timestamp $B$ from same user — noise/overfit control)
+
+---
+
+## EXP-006: Zero-Cold-Start Whole-History 7-Arm Stage 1 Ceiling Test (incl. `note`-Anchored Cross-Note Arm)
+- **Timestamp**: 2026-11-30 06:28–07:12 UTC
+- **Git Commit**: `09d1596371df5aae417da479b68441a6a05af381` (`git_dirty=False`)
+- **Artifacts**: `artifacts/cross-card-wb/exp006-clean-ceiling/` (`summary.json`, `exp006_arms.pth`, `eval_eval_464_*.jsonl`)
+- **Protocol (100% Zero Cold-Start)**:
+  - Frozen `sm130io` (`w64-c1-d2p1u1`, BF16, `EXPERTIUM_END_TO_START=1`, `curve_loss_weight=0.0`).
+  - **Training**: All 2,000 `screen_train` users run as ONE SINGLE UNBROKEN SEQUENCE from `start=0` (cap `500k` raw reviews, `136,872,235` raw reviews total, `1,969.9 s`, `69.6k rev/s` across 7 parallel arms ≈ `487k arm-rev/s`), equal-weighted 4-user groups × 4 steps/group = 2,000 AdamW steps (`lr=1e-3 → 5e-5` cosine, `max_q/user=16,384`, `lambda_idx=1.0`).
+  - **Clean Architecture Fixes**: `v_null = 0` identically, `W_out(bias=False)` zero-init (so `alpha_null = 1` implies `delta_h == 0`), `(W+1)`-way softmax compensation `s_null_eff = s_null + log(n_valid)` for `WriteIndexer`, and strictly causal wrong-timestamp `shuffled_b_w64` sampled from `[0, m'_A)`.
+  - **Added 7th Arm (User's `note`-level hypothesis)**: `note_consol_xnote_w64` anchors on `m_{N(A)}` (previous review of same `note_id`) and attends strictly over `note_B != note_A` in `[m_{N(A)}+1, min(m_{N(A)}+64, m'_A-1)]`.
+  - **Evaluation**: All 464 unseen `eval_464` users run as **100% FULL UNBROKEN HISTORIES** (`27,867,663` instant labels, `585.9 s`, zero chunk resets!).
+
+### 1. True Unbroken Baseline vs Old 32k-Chunked Baseline (`eval_464`)
+- Old 32k-chunked baseline (`EXP-003`): `rw_BCE = 0.280452`, `ua_BCE = 0.274252`, `rw_CE = 0.529640`, `AUC = 0.84409`.
+- **True unbroken whole-history baseline (`EXP-006`)**: **`rw_BCE = 0.275320` (`-1.830%` better!)**, `ua_BCE = 0.272683`, `rw_CE = 0.520947`, `AUC = 0.84700` (`+0.00291`).
+
+### 2. Full 7-Arm Results on 100% Unbroken `eval_464` (`27,867,663` labels)
+| Arm | `rw_BCE` vs Base | 95% Paired CI | `ua_BCE` | `rw_CE` | `AUC` Δ | Wins | `null` | `R@3` | `g_top3` | `gap_1_15` | `gap_16_63` | `gap_64_511` | `gap_512_4095` | `gap_4096p` |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`consolidation_w64`** | **`-0.0133%`** | `[-0.0176, -0.0090]` | **`-0.0177%`** | **`-0.0116%`** | **`+0.00006`** | **333/464 (71.8%)** | 0.025 | **0.711** | 0.979 | `-0.033%` | `-0.012%` | `-0.007%` | `-0.011%` | `-0.010%` |
+| `consolidation_w256` | `-0.0119%` | `[-0.0167, -0.0066]` | `-0.0166%` | `-0.0101%` | `+0.00006` | 319/464 (68.8%) | 0.007 | 0.694 | 0.989 | `-0.034%` | `-0.013%` | `-0.004%` | `-0.008%` | `-0.010%` |
+| `meanpool_w64` | `-0.0113%` | `[-0.0158, -0.0068]` | `-0.0155%` | `-0.0097%` | `+0.00004` | 320/464 (69.0%) | 0.708 | — | — | `-0.029%` | `-0.009%` | `-0.004%` | `-0.010%` | `-0.009%` |
+| `retrieval_w64` | `-0.0108%` | `[-0.0151, -0.0059]` | `-0.0151%` | `-0.0094%` | `+0.00005` | 324/464 (69.8%) | 0.035 | — | — | `-0.034%` | `-0.014%` | `-0.003%` | `-0.005%` | `-0.009%` |
+| `note_consol_xnote_w64` | `-0.0101%` | `[-0.0144, -0.0057]` | `-0.0134%` | `-0.0087%` | `+0.00004` | 304/464 (65.5%) | 0.141 | 0.572 | 0.856 | `-0.020%` | `-0.011%` | `-0.007%` | `-0.009%` | `-0.007%` |
+| `consolidation_xnote_w64` | `-0.0093%` | `[-0.0140, -0.0044]` | `-0.0127%` | `-0.0087%` | `+0.00003` | 312/464 (67.2%) | 0.145 | 0.619 | 0.858 | `-0.021%` | `-0.009%` | `-0.003%` | `-0.008%` | `-0.010%` |
+| `shuffled_b_w64` | `-0.0085%` | `[-0.0131, -0.0030]` | `-0.0110%` | `-0.0082%` | `+0.00001` | 317/464 (68.3%) | 0.156 | — | — | `-0.025%` | `-0.010%` | `-0.001%` | `-0.005%` | `-0.009%` |
+
+### 3. Decisive Head-to-Head Paired Contrasts (`eval_464`)
+- `consolidation_w64` vs `shuffled_b_w64`: **`-0.0048% CI [-0.0075, -0.0025]`**, `ua_BCE -0.0067%`, `AUC +0.00004`, `wins 302/464 (65.1%)` — **statistically significant genuine post-$t_A$ temporal signal!**
+- `consolidation_w64` vs `meanpool_w64`: **`-0.0020% CI [-0.0031, -0.0010]`**, `ua_BCE -0.0023%`, `AUC +0.00001`, `wins 278/464 (59.9%)` — **statistically significant selective attention over uniform window mean!**
+- `consolidation_w64` vs `retrieval_w64`: **`-0.0025% CI [-0.0046, -0.0005]`**, `ua_BCE -0.0026%`, `wins 271/464 (58.4%)` — **post-$t_A$ consolidation significantly beats pre-$t'_A$ retrieval!**
+- `consolidation_w256` vs `consolidation_w64`: `+0.0014% CI [+0.0001, +0.0032]` — wider `W=256` dilutes 1-head softmax; true signal is concentrated in short-range post-$t_A$ (`mean_dist = 10–20` reviews, same-deck/same-day).
+- `meanpool_w64` vs `shuffled_b_w64`: **`-0.0028% CI [-0.0058, -0.0000]`**, `ua_BCE -0.0045%`, `AUC +0.00003`, `wins 277/464 (59.7%)` — uniform session summary already captures 58% of the temporal gain.
+- `consolidation_w64` vs `consolidation_xnote_w64`: **`-0.0040% CI [-0.0058, -0.0021]`** (`gap_1_15: -0.0126%`) — sibling cards (`same_note`) are a major contributor at short gaps, AND `xnote` arms have empty windows on ~12% of queries (single-note decks), forfeiting baseline calibration on those queries.
+- `note_consol_xnote_w64` vs `consolidation_xnote_w64`: `-0.0008% CI [-0.0021, +0.0006]` overall, but on `gap_64_511` (`5.61M` labels, where `deck:0/1` begin flushing) `note_consol_xnote_w64` gets `-0.007%` (matching `consolidation_w64`, beating `shuffled_b_w64` by `-0.0062%` and `meanpool_w64` by `-0.0023%`!).
+- Consistent across BOTH history-length slices (`short<=32k`: `-0.0193%` vs base / `-0.0070%` vs `shuffled_b`; `long>32k`: `-0.0126%` vs base / `-0.0046%` vs `shuffled_b`, `75.7%` user wins).
+
+### 4. Selectivity Audit (30 Unseen Unbroken Eval Users)
+- `consolidation_w64` (`R@3 = 0.717`, `g_top3 = 0.964`): boosts `same_deck` `76.4% → 81.5%` (Teacher) / `85.9%` (Indexer Top-3), `same_day` `83.6% → 87.2%` / `92.0%`, `mean_dist = 20.2` / `13.8`.
+- `consolidation_xnote_w64` (`R@3 = 0.704`, `g_top3 = 0.967`): boosts `same_deck` `65.8% → 72.5%` / `82.3%`, `same_day` `84.5% → 87.3%` / `93.8%`, `mean_dist = 20.8` / `10.3`.
+- `note_consol_xnote_w64` (`R@3 = 0.644`, `g_top3 = 0.961`): boosts `same_deck` `67.5% → 73.3%` / `81.6%`, `same_day` `85.5% → 86.1%` / `88.3%`, `mean_dist = 21.5` / `16.7`.
+- `retrieval_w64`: almost flat (`same_deck 75.0% → 76.0%`, `same_day 82.8% → 83.7%`, `mean_dist = 24.7`).
+
+### 5. Key Diagnosis & Open Questions Before Stage 2 / Next Iteration
+1. **Signal is 100% REAL (zero cold-start confound), yet TINY (`-0.0133%` total; `-0.0048%` net over `shuffled_b`; `-0.0020%` net over `meanpool`)** — 4× to 25× smaller than the `-0.05%` to `-0.10%` practical target.
+2. **Two Competing Explanations to Test Immediately**:
+   - **Bottle-necked Readout (`EXP-007a` Rich Upper-Bound Ceiling)**: Was `-0.0133%` artificially capped by 1-head linear attention + frozen `head_p` + missing raw features (`rating_B`, `duration_B`, `h_ans[m_A]`, `gap` to `m'_A`) + missing global un-decayed user mean / cheap O(1) session stats (`E3`)?
+   - **True Stage 2 Injection into `card:0` vs `note:0` (`EXP-007b`)**: Writing into `card:0` (layer 0) or `note:0` (layer 2, strictly `note_B != note_A`) feeds through all downstream nonlinear RWKV layers (`deck:0`, `preset:0`, `user:0`, `deck:1`), AND testing `Write-Only (w=1, a=0, kd=0)` + per-target cap on **zero-cold-start** histories gives the definitive verdict on both `card:0` and `note:0` Eager Write-Back.
+3. Also invoking external reviewers (**Claude Code** & **DeepSeek `dsh`**) on `EXP-006` results to challenge assumptions and propose high-leverage architectural breakthroughs before committing GPU time to `EXP-007`.
