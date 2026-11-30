@@ -5,6 +5,7 @@ import os
 import torch
 
 from expertium.model.rwkv_ops import RWKV7_WKV, reference_rwkv7, quant_aware_rwkv7
+from expertium.model.state_vq_hooks import vq_shift, vq_wkv
 from rwkv.model.fused_shift import FusedShiftLerp
 from rwkv.model.exact_index import ExactShiftGather, shift_order
 from rwkv.model.exact_group_norm import ExactGroupNorm
@@ -137,6 +138,8 @@ class RWKV7ChannelMixer(ModuleType):
         self.exact_shift = False
         self.native_shift = False  # F65d
         self.native_shift_handle = 0
+        # SM32b state-VQ QAT (expertium/model/state_vq_hooks.py): stream index of the codec, -1 = off.
+        self.state_vq_slot = -1
         assert config.d_model // config.n_heads in (16, 32)  # 16: expertium.variants w80 (NVRTC K=16 kernel)
         self.d_model = config.d_model
         with torch.no_grad():
@@ -176,6 +179,8 @@ class RWKV7ChannelMixer(ModuleType):
                 dim=1,
                 index=time_shift_select_BT.unsqueeze(-1).expand(-1, -1, self.d_model),
             )
+        if self.state_vq_slot >= 0:
+            x_shift_BTC = vq_shift(x_shift_BTC, time_shift_select_BT, self.state_vq_slot, 1)
         k_BTK = self.W_k(torch.lerp(x_BTC, x_shift_BTC, self.lerp_k))
         if self.native_glue and k_BTK.requires_grad and k_BTK.is_cuda:
             hidden = torch.ops.rwkv_native.channel_glue(k_BTK, self.native_channel_forward_handle)
@@ -272,6 +277,15 @@ class RWKV7TimeMixer(ModuleType):
         self.native_group_norm = False
         self.native_group_chains_handle = 0
         self.native_group_tree_handle = 0
+        # SM32b state-VQ QAT (expertium/model/state_vq_hooks.py): stream index of the codec, -1 = off.
+        self.state_vq_slot = -1
+        # SM137 trained smaller state (expertium.variants state_value_lanes / state_key_lanes): when lane_masked, the
+        # key and value lanes outside the kept ones are zeroed after W_k / W_v (before the per-head L2 norm), so the WKV
+        # state keeps exact zeros outside its first V rows x first K columns of every head. False = today's model, bit
+        # for bit (plain int attributes: no parameter or buffer, state_dict unchanged).
+        self.lane_masked = False
+        self.lane_value_keep = config.d_model // config.n_heads
+        self.lane_key_keep = config.d_model // config.n_heads
         assert config.d_model % config.n_heads == 0
         self.layer_id = layer_id
         C = config.d_model
@@ -376,6 +390,15 @@ class RWKV7TimeMixer(ModuleType):
             )
             self.dropout = torch.nn.Dropout(p=config.dropout)
 
+    def set_state_lanes(self, value_lanes: int, key_lanes: int):
+        """SM137: keep the first `value_lanes` value lanes (state rows) and the first `key_lanes` key lanes (state
+        columns) of every head; the other lanes of k and v are zeroed in every forward."""
+        if not (0 < value_lanes <= self.K and 0 < key_lanes <= self.K):
+            raise ValueError(f"state lanes {value_lanes} x {key_lanes} outside the head size {self.K}")
+        self.lane_value_keep = int(value_lanes)
+        self.lane_key_keep = int(key_lanes)
+        self.lane_masked = value_lanes < self.K or key_lanes < self.K
+
     @FunctionType
     def forward(self, in_BTC, v0_BTC, time_shift_select_BT, skip_BT):
         B, T, C = in_BTC.shape
@@ -394,6 +417,8 @@ class RWKV7TimeMixer(ModuleType):
                     x_BTC, dim=1,
                     index=time_shift_select_BT.unsqueeze(-1).expand(-1, -1, self.d_model),
                 )
+            if self.state_vq_slot >= 0:
+                x_shift_BTC = vq_shift(x_shift_BTC, time_shift_select_BT, self.state_vq_slot, 0)
             rkvdag_8BTC = torch.lerp(
                 x_BTC.unsqueeze(0), x_shift_BTC.unsqueeze(0), self.rkvdag_lerp
             )
@@ -402,15 +427,21 @@ class RWKV7TimeMixer(ModuleType):
         )
         r_BTC = self.W_r(r_BTC)
         k_BTC = self.W_k(k_BTC)
+        if self.lane_masked:   # SM137: key lanes >= lane_key_keep of every head -> 0
+            k_BTC = k_BTC * ((torch.arange(C, device=k_BTC.device) % K) < self.lane_key_keep).to(k_BTC.dtype)
         k_scale_BTH = torch.nn.functional.sigmoid(self.k_scale_linear(k_scale_BTC))
         v_scale_BTH = torch.nn.functional.sigmoid(self.v_scale_linear(v_scale_BTC))
 
         if self.layer_id == 0:
             v_BTC = self.W_v(v_BTC)
+            if self.lane_masked:   # SM137: value lanes >= lane_value_keep of every head -> 0
+                v_BTC = v_BTC * ((torch.arange(C, device=v_BTC.device) % K) < self.lane_value_keep).to(v_BTC.dtype)
             v0_BTC = v_BTC
         else:
             v_lerp_BTC = torch.nn.functional.sigmoid(self.v_lora_simple(v_BTC))
             v_BTC = torch.lerp(self.W_v(v_BTC), v0_BTC, v_lerp_BTC)
+            if self.lane_masked:   # SM137: value lanes >= lane_value_keep of every head -> 0
+                v_BTC = v_BTC * ((torch.arange(C, device=v_BTC.device) % K) < self.lane_value_keep).to(v_BTC.dtype)
 
         a_BTC = torch.nn.functional.sigmoid(self.a_lora_simple(a_BTC))
         g_BTC = self.lora_B_g(torch.nn.functional.sigmoid(self.lora_A_g(g_BTC)))
@@ -430,7 +461,10 @@ class RWKV7TimeMixer(ModuleType):
         k_deformed_BTHK = k_BTHK
         k_BTHK = k_BTHK * a_BTHK
 
-        if self.state_qmax != float("inf") or self.state_lowrank_rank > 0:
+        if self.state_vq_slot >= 0:
+            # SM32b: card/note state through the VQ codec at every stored step (STE), float32 per-step recurrence.
+            out_BTHK = vq_wkv(r_BTHK, k_BTHK, v_BTHK, w_BTHK, a_BTHK, k_deformed_BTHK, skip_BT, self.state_vq_slot)
+        elif self.state_qmax != float("inf") or self.state_lowrank_rank > 0:
             # QAT: simulate per-step deploy state storage for this stream (card/note) -- low-rank
             # truncation if configured, else int-N quant. Runs the quant-aware per-step reference
             # (requires RWKV_NO_JIT). deck/preset/global stay off and keep the fast kernel.
@@ -455,7 +489,7 @@ class RWKV7TimeMixer(ModuleType):
             out_BTC = torch.ops.rwkv_native.group_norm(out_BTHK.view(B*T,C),self.out_group_norm.weight,
                        self.out_group_norm.bias,self.out_group_norm.num_groups,self.out_group_norm.eps,
                        self.native_group_chains_handle,self.native_group_tree_handle).view(B,T,C)
-        elif self.exact_group_norm and out_BTHK.is_cuda and C == 32:
+        elif self.exact_group_norm and out_BTHK.is_cuda:  # any C (wide-kernels port: 64/80 channels)
             out_BTC = ExactGroupNorm.apply(out_BTHK.view(B * T, C), self.out_group_norm.weight,
                                            self.out_group_norm.bias, self.out_group_norm.num_groups,
                                            self.out_group_norm.eps).view(B, T, C)
