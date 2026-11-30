@@ -613,6 +613,15 @@
   - **vs Matched Unfrozen 6L `arm0_ctl` (`0.275279`)**: **`rw_BCE = +0.4099% CI [+0.3553, +0.4746]`**, `wins = 28/464 (6.0%)`.
   - **Intervening-gap breakdown vs 6L `sm130io`**: `gap_1_15: +0.217%`, `gap_16_63: +0.302%`, `gap_64_511: +0.361%`, `gap_512_4095: +0.409%`, **`gap_4096p: +0.603%`**!
   - **Key Insight**: Dropping `deck:1` from a pretrained 6-layer model leaves a huge **`+0.395%`** gap (heaviest at `gap_4096p: +0.603%`) even after 2,000u unfrozen fine-tuning (`lr_trunk=1.5e-4`) — either due to warm-start surgery plasticity loss OR genuine 6th-layer post-`user:0` depth/deck-read value on Query rows. Testing `d1_cdn_shared24` (running) and true from-scratch `EXP-012` (`d1_ctl` vs `d2_ctl` vs `d1_cdn_shared24`) will cleanly separate both!
+- **Arm 11b — `d1_cdn_shared24` (5-Layer Warm-Start + Shared-Bottleneck `B=24` 3-Stream `card:0 + deck:0 + note:0`, `165,332 + 18,424 = 183,756` params — `1,301` FEWER params than 6L `sm130io`!, `1,731.3 s` @ `71.3k rev/s`)**:
+  - Trained gates cleanly activated across ALL 3 streams: `a_card = 0.0336`, `a_deck = 0.0099`, `a_note = 0.0144`.
+  - **100% Unbroken `eval_464` (`27,867,663` labels)**: `main_k3 = 0.276274`, **`k4 = 0.276274`** (6-decimal convergence!).
+    - **vs Matched 5-Layer Control `d1_ctl` (`0.276407`)**: **`rw_BCE = -0.0481% CI [-0.0831, -0.0267]`**, `ua_BCE = -0.0371%`, `rw_CE = -0.0355%`, `AUC = +0.00019`, **`wins = 348/464 (75.0%)`**, `gap_4096p = -0.0542%`!
+    - **vs Frozen 6L `sm130io` (`0.275320`)**: `rw_BCE = +0.3467% CI [+0.3058, +0.3894]` (`wins = 44/464 = 9.5%`, `gap_4096p = +0.5489%`).
+  - **Two Major Takeaways from `EXP-011`**:
+    1. **4.6× Writer Compression Works (`18.4k` vs `85.1k` params)**: Our tiny `SharedBottleneckMultiStreamWriter` (`B=24`, only `18,424` params) delivers **`-0.0481%`** (`75.0%` user wins) over `d1_ctl` — nearly matching the full `85k`-param 2k gain (`-0.0550%`) at `4.6×` fewer parameters!
+    2. **Warm-Start Surgery Cannot Overcome Dropping Pretrained `deck:1` in 2,000u**: Even with `-0.0481%` self-replace recovery, warm-start 5-layer remains `+0.347%` behind pretrained 6-layer `sm130io`. Next: (a) test `d2_cn_shared32` (`17.6k` writer on 6L, `WB05`), and (b) run **true unconfounded FROM-SCRATCH `EXP-012`** (`d2_ctl` vs `d1_ctl` vs 5-layer Self-Replace using upstream hybrid `Muon + AdamW` + WSD `one_minus_sin`) to measure the true intrinsic gap of removing `deck:1` without warm-start surgery bias!
+
 
 
 
