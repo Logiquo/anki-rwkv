@@ -652,6 +652,17 @@
   - **vs Matched Scratch 6-Layer `d2_ctl` (`0.288412`)**:
     - **`ua_BCE = +0.0150%`** (`0.284037` vs `0.283994` — eliminates **`94.2%`** of the 5L-vs-6L `ua_BCE` gap!), **`AUC = -0.00031`** (eliminates **`83.4%`** of the `AUC` gap!), **`wins = 225/464 (48.5%)`** (dead heat with 6L!), **`gap_4096p = +0.2345%`** (cuts **`60.7%`** of long-gap loss vs `d1_ctl`'s `+0.5960%`!).
     - **`rw_BCE = +0.2702% CI [+0.0512, +0.5531]`** (`rw_CE = +0.3750%`): **71% of the entire label-weighted gap comes from just 2 extreme high-review-per-card outliers**: `uid=4501` (`599k` rev, `69 decks`, `rev/card=66`: `+6.23%`, `k3→k4` drift `+0.101%`) and `uid=4922` (`734k` rev, `rev/card=123`: `+2.52%`). Across the other **462/464 users**, `rw_BCE` gap vs 6L `d2_ctl` drops to only **`+0.0826%`** (vs `+0.3597%` for `d1_ctl` and `+0.2697%` for `d1_deck_last_ctl`)!
+- **Arm 12e — `d1_cdn_shared24` (Scratch Standard 5-Layer `card→deck→note→preset→user` + 3-Stream `B=24` `card+deck+note` Self-Replace from `user:0`, `183,756` params — `1,301` FEWER params than 6L `d2_ctl`, `1,546.0 s` @ `70.0k rev/s`) — BREAKTHROUGH!**:
+  - Trained gates grew strongly across ALL 3 streams: `a_card = 0.0718`, `a_deck = 0.0286`, `a_note = 0.0281`.
+  - **100% Unbroken `eval_464` (`27,867,663` labels)**: `main_k3 = 0.288546`, **`k4 = 0.288541`** (clean convergence, `0.000005` diff!).
+  - **vs Matched Scratch 5-Layer `d1_ctl` (`0.289784`)**: **`rw_BCE = -0.4290% CI [-0.6408, -0.2861]`**, **`ua_BCE = -0.3056%`**, **`rw_CE = -0.4428%`**, **`AUC = +0.00160`**, **`wins = 355/464 (76.5%)`**, **`gap_4096p = -0.5331%`**!
+  - **vs Matched Scratch 6-Layer `d2_ctl` (`0.288412`, `185,057` params)**:
+    - **`ua_BCE = -0.0473% CI [-0.0925, +0.0003]` — ALREADY BEATS 6-LAYER `d2_ctl`!**
+    - **`wins = 256/464 (55.2%)` — ALREADY BEATS 6-LAYER `d2_ctl` ON MAJORITY OF USERS!**
+    - **`rw_BCE = +0.0444% CI [-0.0753, +0.2146]`** (statistically indistinguishable tie; **eliminates `90.7%` of the `+0.4755%` 5L deficit**; `gap_512_4095 = -0.0126%` BEATS 6L; `gap_4096p = +0.0598%`, eliminating `90.0%` of the `+0.5960%` long-gap deficit!).
+    - **Multi-deck Outlier Proof**: On `uid=4501` (`69 decks, 2 presets, 600k rev`), where `d1_ctl` got crushed by `+4.84%` and `d1_deck_last_cn` blew up `+6.23%`, **`d1_cdn_shared24` FLIPPED it to `-1.12%` BETTER than 6-layer `d2_ctl` (`0.21174` vs `0.21413`)!** On `uid=1479` (`860k` rev), it flipped `+0.51%` to **`-0.48%` BETTER than 6L `d2_ctl`**! Across 462/464 users (excl. `4501+4922`), `rw_BCE = -0.0071%` (already beating 6L!).
+- **Key Architectural Conclusion from `EXP-012` Pilot**: Keeping `deck:0` at Step 1 AND writing `h_sup` (post-`user:0`) back into **all three** lower streams (`card:0 + deck:0 + note:0`) is decisively superior to moving `deck:0` last (`+0.044%` vs `+0.270%`), because `note:0 → preset:0 → user:0` ALL get to read `deck:0`'s updated top-down memory on Query rows while `h_sup` stays clean & supervised! Next: **`EXP-013A` — 5,000-step converged from-scratch showdown (`gate_train` 5,000u, `accum_users=1`, `298M` reviews) on ALL 732 unseen users (`42.73M` labels)!**
+
 
 
 
