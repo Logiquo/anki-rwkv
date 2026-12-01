@@ -647,6 +647,12 @@
   - `eval_464` (`27,867,663` labels): `rw_BCE = 0.289420`, `ua_BCE = 0.284473`, `rw_CE = 0.553183`, `ua_AUC = 0.82845`.
   - **vs Matched Scratch 6-Layer `d2_ctl`**: **`rw_BCE = +0.3494% CI [+0.2303, +0.5012]`**, `ua_BCE = +0.1686%`, `rw_CE = +0.4609%`, `AUC = -0.00149`, `wins = 159/464 (34.3%)` (`gap_1_15: +0.212%`, `gap_16_63: +0.174%`, `gap_4096p: +0.514%`).
   - **FREE `-0.126 pp` Reordering Gain vs Standard 5-Layer `d1_ctl` (`0.289784 → 0.289420`)**: Moving `deck:0` (and its `channel_mixer`) AFTER `user:0` eliminates **`26.5%`** of the 5L-vs-6L `rw_BCE` gap, **`35.0%`** of the `ua_BCE` gap, and **`43–55%`** of the short-gap (`gap_1_63`) gap for **ZERO extra parameters, ZERO extra state, and ZERO compute**!
+- **Arm 12d — `d1_deck_last_cn_shared32` (Scratch Reordered 5-Layer `card→note→preset→user→deck` + 2-Stream `card+note` `B=32` Self-Replace from `h_post_deck0`, `182,980` params — `2,077` FEWER params than 6L `d2_ctl`, `1,371.7 s` @ `78.9k rev/s`)**:
+  - `eval_464` (`27,867,663` labels): `main_k3 = 0.289187`, `k4 = 0.289192`.
+  - **vs Matched Scratch 6-Layer `d2_ctl` (`0.288412`)**:
+    - **`ua_BCE = +0.0150%`** (`0.284037` vs `0.283994` — eliminates **`94.2%`** of the 5L-vs-6L `ua_BCE` gap!), **`AUC = -0.00031`** (eliminates **`83.4%`** of the `AUC` gap!), **`wins = 225/464 (48.5%)`** (dead heat with 6L!), **`gap_4096p = +0.2345%`** (cuts **`60.7%`** of long-gap loss vs `d1_ctl`'s `+0.5960%`!).
+    - **`rw_BCE = +0.2702% CI [+0.0512, +0.5531]`** (`rw_CE = +0.3750%`): **71% of the entire label-weighted gap comes from just 2 extreme high-review-per-card outliers**: `uid=4501` (`599k` rev, `69 decks`, `rev/card=66`: `+6.23%`, `k3→k4` drift `+0.101%`) and `uid=4922` (`734k` rev, `rev/card=123`: `+2.52%`). Across the other **462/464 users**, `rw_BCE` gap vs 6L `d2_ctl` drops to only **`+0.0826%`** (vs `+0.3597%` for `d1_ctl` and `+0.2697%` for `d1_deck_last_ctl`)!
+
 
 
 
