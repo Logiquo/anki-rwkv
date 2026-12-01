@@ -734,29 +734,30 @@ def run_interleaved_wkv_buckets(
     N_real, H, K = real_r.shape
     E = virt_r.size(0)
 
-    all_r = torch.cat([real_r, virt_r.to(dtype)], dim=0)
-    all_k = torch.cat([real_k, virt_k.to(dtype)], dim=0)
-    all_v = torch.cat([real_v, virt_v.to(dtype)], dim=0)
-    all_w = torch.cat([real_w.float(), virt_w.float()], dim=0)
-    all_a = torch.cat([real_a, virt_a.to(dtype)], dim=0)
-    all_kd = torch.cat([real_kd, virt_kd.to(dtype)], dim=0)
-    all_skip = torch.cat([real_skip, torch.zeros(E, dtype=torch.bool, device=device)], dim=0)
+    # Single vectorized sort by (card_uid, time_key)
     all_cards = torch.cat([real_card_uid, virt_card_uid], dim=0)
     all_tkey = torch.cat([real_time_key, virt_time_key], dim=0)
     N_all = N_real + E
-
-    # Single vectorized sort by (card_uid, time_key)
     sort_key = all_cards * (max_time_key + 2) + all_tkey
     order = torch.argsort(sort_key)
-
     s_cards = all_cards.index_select(0, order)
-    s_r = all_r.index_select(0, order)
-    s_k = all_k.index_select(0, order)
-    s_v = all_v.index_select(0, order)
-    s_w = all_w.index_select(0, order)
-    s_a = all_a.index_select(0, order)
-    s_kd = all_kd.index_select(0, order)
-    s_skip = all_skip.index_select(0, order)
+    del all_cards, all_tkey, sort_key
+
+    def _cat_sort(real_t, virt_t, as_f32: bool = False):
+        tmp = torch.cat([real_t.float(), virt_t.float()], dim=0) if as_f32 else torch.cat([real_t, virt_t.to(dtype)], dim=0)
+        out = tmp.index_select(0, order)
+        del tmp
+        return out
+
+    s_r = _cat_sort(real_r, virt_r)
+    s_k = _cat_sort(real_k, virt_k)
+    s_v = _cat_sort(real_v, virt_v)
+    s_w = _cat_sort(real_w, virt_w, as_f32=True)
+    s_a = _cat_sort(real_a, virt_a)
+    s_kd = _cat_sort(real_kd, virt_kd)
+    tmp_skip = torch.cat([real_skip, torch.zeros(E, dtype=torch.bool, device=device)], dim=0)
+    s_skip = tmp_skip.index_select(0, order)
+    del tmp_skip
 
     counts = torch.bincount(s_cards, minlength=num_cards)                  # [C]
     starts = counts.cumsum(0) - counts                                     # [C]
@@ -774,6 +775,7 @@ def run_interleaved_wkv_buckets(
 
     out_sorted = torch.empty((N_all, H, K), dtype=dtype, device=device)
     card_to_local = torch.empty(num_cards, dtype=torch.long, device=device)
+    no_grad = not torch.is_grad_enabled()
 
     for lo, hi in zip(edges[:-1], edges[1:]):
         bkt_cards = torch.nonzero((counts > lo) & (counts <= hi)).squeeze(-1)
@@ -790,7 +792,10 @@ def run_interleaved_wkv_buckets(
 
         def _pack(src_ev, fill_val=0.0):
             buf = torch.full((B_bkt * L_bkt, H, K), fill_val, dtype=src_ev.dtype, device=device)
-            buf = buf.index_copy(0, flat_dst, src_ev.index_select(0, ev_idx))
+            if no_grad:
+                buf.index_copy_(0, flat_dst, src_ev.index_select(0, ev_idx))
+            else:
+                buf = buf.index_copy(0, flat_dst, src_ev.index_select(0, ev_idx))
             return buf.view(B_bkt, L_bkt, H, K)
 
         b_r = _pack(s_r, 0.0)
@@ -800,19 +805,31 @@ def run_interleaved_wkv_buckets(
         b_a = _pack(s_a, 0.0)
         b_kd = _pack(s_kd, 0.0)
         b_skip = torch.ones(B_bkt * L_bkt, dtype=torch.bool, device=device)
-        b_skip = b_skip.index_copy(0, flat_dst, s_skip.index_select(0, ev_idx)).view(B_bkt, L_bkt)
+        if no_grad:
+            b_skip.index_copy_(0, flat_dst, s_skip.index_select(0, ev_idx))
+            b_skip = b_skip.view(B_bkt, L_bkt)
+        else:
+            b_skip = b_skip.index_copy(0, flat_dst, s_skip.index_select(0, ev_idx)).view(B_bkt, L_bkt)
 
         if b_r.is_cuda:
             b_out = RWKV7_WKV.apply(b_r, b_k, b_v, b_w, b_a, b_kd, b_skip)
         else:
             b_out = reference_rwkv7(b_r, b_k, b_v, b_w, b_a, b_kd, b_skip)
 
-        out_sorted = out_sorted.index_copy(0, ev_idx, b_out.reshape(B_bkt * L_bkt, H, K).index_select(0, flat_dst))
+        if no_grad:
+            out_sorted.index_copy_(0, ev_idx, b_out.reshape(B_bkt * L_bkt, H, K).index_select(0, flat_dst))
+            del b_r, b_k, b_v, b_w, b_a, b_kd, b_skip, b_out, ev_local_b, ev_idx, flat_dst
+        else:
+            out_sorted = out_sorted.index_copy(0, ev_idx, b_out.reshape(B_bkt * L_bkt, H, K).index_select(0, flat_dst))
 
+    del s_r, s_k, s_v, s_w, s_a, s_kd, s_skip, s_cards, counts, starts, pos_in_card, card_to_local
     # Invert sort to recover original order, then slice [:N_real]
     inv_order = torch.empty_like(order)
     inv_order.scatter_(0, order, torch.arange(N_all, device=device))
-    return out_sorted.index_select(0, inv_order[:N_real])
+    del order
+    res = out_sorted.index_select(0, inv_order[:N_real])
+    del out_sorted, inv_order
+    return res
 
 
 def forward_variant_with_hidden(model, batch) -> tuple[torch.Tensor, torch.Tensor]:

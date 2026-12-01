@@ -436,6 +436,7 @@ def forward_5l_arm(
         real_skip = torch.ones(n_canon, dtype=torch.bool, device=device).index_copy(
             0, ft[stream_idx], torch.cat(sk_sp, 0).index_select(0, fp[stream_idx])
         )
+        del r_sp, k_sp, v_sp, w_sp, a_sp, kd_sp, sk_sp
         vr, vk, vv, vw, va, vkd = writes
         real_wkv_out = run_interleaved_wkv_buckets(
             real_r, real_k, real_v, real_w, real_a, real_kd, real_skip,
@@ -443,7 +444,9 @@ def forward_5l_arm(
             vr, vk, vv, vw, va, vkd, ans_uids[sname], virt_tkey,
             num_cards=num_ents[sname], max_time_key=max_tkey,
         )
+        del real_r, real_k, real_v, real_w, real_a, real_kd, real_skip, vr, vk, vv, vw, va, vkd, writes
         bkt_wkv = real_wkv_out.index_select(0, fg[stream_idx]).split(fs[stream_idx])
+        del real_wkv_out
         outs = []
         cm_stripped = getattr(block, "cmix_stripped", False)
         for (x_in, rb, kb, vb, gb, ts_bt, L), wsp in zip(pre_cache, bkt_wkv):
@@ -457,31 +460,31 @@ def forward_5l_arm(
         for step_idx, (si, li) in enumerate(model.layer_steps)
         if li == 0 and STREAM_IDX_TO_NAME.get(si) in target_streams
     }
+    target_to_idx = {sname: idx_s for idx_s, sname in enumerate(target_streams)}
 
     def _one_pass(prev_tensors: tuple | None, need_final: bool):
         x = model.features2card(batch_start)
         v0s = [[None] * len(splits) for splits in batch.sub_gather]
-        writes_by_s = {}
         stats = {}
+        hs_ans = sup_proj = None
         if prev_tensors is not None:
-            h_sup_prev = prev_tensors[0]
-            hs_ans = h_sup_prev.index_select(0, ans_rows)
+            hs_ans = prev_tensors[0].index_select(0, ans_rows)
             sup_proj = extra_mod.encode_sup(hs_ans)
-            for idx_s, sname in enumerate(target_streams):
-                h_s_ans = prev_tensors[1 + idx_s].index_select(0, ans_rows)
-                vr, vk, vv, vw, va, vkd, amean = extra_mod.forward_stream(
-                    sname, hs_ans, h_s_ans, sup_proj=sup_proj, force_zero_gate=force_zero_gate
-                )
-                writes_by_s[sname] = (vr, vk, vv, vw, va, vkd)
-                stats[f"a_{sname}"] = float(amean.item())
 
         captured = {}
         h_sup_cur = None
         for step_idx, (i, layer) in enumerate(model.layer_steps):
             blk = getattr(getattr(model.rwkv_modules, str(i)).blocks, str(layer))
             sname = step_to_target.get(step_idx)
-            if sname is not None and sname in writes_by_s:
-                x, v0s[i] = _run_layer0_with_writes(blk, x, i, sname, writes_by_s[sname])
+            if sname is not None and prev_tensors is not None:
+                h_s_ans = prev_tensors[1 + target_to_idx[sname]].index_select(0, ans_rows)
+                vr, vk, vv, vw, va, vkd, amean = extra_mod.forward_stream(
+                    sname, hs_ans, h_s_ans, sup_proj=sup_proj, force_zero_gate=force_zero_gate
+                )
+                del h_s_ans
+                stats[f"a_{sname}"] = float(amean.item())
+                x, v0s[i] = _run_layer0_with_writes(blk, x, i, sname, (vr, vk, vv, vw, va, vkd))
+                del vr, vk, vv, vw, va, vkd
             else:
                 outs = []
                 for s, xs in enumerate(x.index_select(0, fg[i]).split(fs[i])):
@@ -716,6 +719,8 @@ def _evaluate_unbroken(arm_name: str, model, extra_mod, eval_users: list[int], w
                 continue
             b_cpu, md = item
             ev_raw += md["n_raw"]
+            if md["n_raw"] > 150_000:
+                torch.cuda.empty_cache()
             batch = b_cpu.to("cuda")
             del b_cpu
             logits, _ = forward_5l_arm(arm_name, model, extra_mod, batch, md, picard_k=picard_k)
