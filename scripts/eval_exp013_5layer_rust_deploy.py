@@ -1,23 +1,31 @@
 #!/usr/bin/env python3
-"""Exact Shipped Anki Rust Deployment Verification (§4.1/§4.2 + §7 + §8.4) for 5-Layer
+"""PyTorch/Triton Emulation of Anki Rust Deployment Numerics (§4.1/§4.2 + §7 + §8.4) for 5-Layer
 `d1_cdn_shared24` (183,756 params, NO `deck:1`) vs Matched 6-Layer `d2_ctl` (185,057 params)
 on ALL 732 Unseen Whole-History Users (42.73M Instant Labels).
 
-Verifies EVERY deployment detail under exact Anki Rust semantics:
+Scope & Disclaimers (per independent audit):
+  - `docs/SMALL_MODEL_INTEGRATION.md` documents the 13-step `331.5k` model; this harness emulates
+    the same §4.2 `w8-pc` / §7 FP32 / §8.4 `fp16`-shift + per-row `s8` numerical rules in PyTorch
+    and Triton on our Instant-Only 5-layer and 6-layer models.
+  - The current shipped Anki Rust runtime loads `f32` weights only (`§4.2:140`) and does not yet
+    implement the top-down Self-Replace writer or post-write `s8` commit; this is a numerical
+    emulation of the proposed Rust deployment spec, not an execution of compiled Rust code.
+  - CPU latency measurements are single-threaded PyTorch eager timings (including per-row
+    `features2card` embedding and `instant_head_logits` inside the timed loop), not Rust timings.
+
+Emulated Deployment Rules:
   1. PURE IEEE float32 end-to-end (92 input features, trunk, heads, writer, deck/preset/user states) —
      ZERO BF16 anywhere (`docs/SMALL_MODEL_INTEGRATION.md` §7:404).
-  2. EXACT §8.4 `fp16` storage round-trip of `shift` AND `channel_shift` on `card:0` and `note:0`.
-  3. EXACT §8.4 per-row (`K=16`, `20 B/row`) symmetric int8 (`s8`) WKV state quantization on
+  2. §8.4 `fp16` storage round-trip of `shift` AND `channel_shift` on `card:0` and `note:0`.
+  3. §8.4 per-row (`K=16`, `20 B/row`) symmetric int8 (`s8`) WKV state quantization on
      `card:0` and `note:0` (applied once per committed review after virtual write), while `deck:0`,
-     `preset:0`, `user:0` (and `deck:1` for 6L) stay PURE float32 per §8.4!
-  4. EXACT §4.2 `w8-pc` per-output-row symmetric int8 on EVERY 2D `.weight` in BOTH trunk AND all
+     `preset:0`, `user:0` (and `deck:1` for 6L) stay PURE float32 per §8.4.
+  4. §4.2 `w8-pc` per-output-row symmetric int8 on EVERY 2D `.weight` in BOTH trunk AND all
      17 2D Linear layers (`17,472` params) of `SharedBottleneckMultiStreamWriter`.
-  5. Picard `K=6` default (proven `<= 0.0001%` BCE / `~1e-6` logit error vs TRUE 1-row online
-     sequential `K=∞` even with `deck:0` feedback on 130k-review single-deck histories!).
-  6. Multi-user true 1-row online sequential FP32 Rust parity check (3 fresh_268 users + uid=4501)
-     for `f32_fp32`, `f32_s8`, and `w8_s8`.
-  7. Real single-threaded CPU batch=1 latency benchmark (`6L d2_ctl` vs `5L d1_ctl` vs
-     `5L d1_cdn_shared24`, Query row / Update row / 1Q+1U pair / 4Q+1U Anki review).
+  5. Picard `K=6` parallel evaluation checked against true 1-row sequential FP32 execution on 4
+     unseen users (`fresh_268[:3]` + `uid=4501`, 500-review prefixes) for `f32_fp32`, `f32_s8`, and `w8_s8`.
+  6. Single-threaded CPU batch=1 end-to-end latency (`6L d2_ctl` vs `5L d1_ctl` vs
+     `5L d1_cdn_shared24`: Query row, Update row, 1Q+1U pair, and actual full-history replay row mix).
 """
 
 from __future__ import annotations
@@ -368,9 +376,13 @@ def forward_5l_exact_rust(
 
 @torch.no_grad()
 def run_online_5l_rust_sequential(
-    arm_name: str, model, extra_mod, batch, meta: dict, quantize_s8: bool = True, fp16_shift: bool = True, device=None
+    arm_name: str, model, extra_mod, batch, meta: dict, quantize_s8: bool = True, fp16_shift: bool = True,
+    device=None, time_end_to_end: bool = False,
 ):
-    """True 1-row-at-a-time online sequential FP32 Rust reference (zero Picard!) for any 5L/6L arm."""
+    """True 1-row-at-a-time online sequential FP32 reference (zero Picard!) for any 5L/6L arm.
+    When `time_end_to_end=True`, per-row `features2card` embedding and `instant_head_logits`
+    (on query rows) are included inside the per-row timer so latency reflects full single-row work.
+    """
     if device is None:
         device = next(model.parameters()).device
     spec = ARM_SPECS[arm_name]
@@ -381,7 +393,7 @@ def run_online_5l_rust_sequential(
     bs = batch.start.to(device=device, dtype=torch.float32)
     if model.zero_features_on:
         bs = bs.index_fill(-1, torch.tensor(model.zero_features, dtype=torch.long, device=device), 0.0)
-    x_emb = model.features2card(bs)
+    x_emb = None if time_end_to_end else model.features2card(bs)
     n_rows = bs.size(0)
     is_query_np = meta["is_query_np"]
     stream_uids = [u.numpy() for u in meta["stream_uids"]]
@@ -418,7 +430,7 @@ def run_online_5l_rust_sequential(
     for t in range(n_rows):
         is_skip = bool(is_query_np[t])
         t0 = time.perf_counter()
-        x = x_emb[t : t + 1]
+        x = model.features2card(bs[t : t + 1]) if time_end_to_end else x_emb[t : t + 1]
         v0s = {}
         h_sup = None
         captured = {}
@@ -434,7 +446,7 @@ def run_online_5l_rust_sequential(
             )
             if not is_skip:
                 # If no virtual write will follow on this stream, quantize s8 immediately;
-                # otherwise quantize s8 once AFTER the virtual write (exact Rust commit semantics).
+                # otherwise quantize s8 once AFTER the virtual write (proposed Rust commit semantics).
                 if (sname is None or extra_mod is None) and quantize_s8 and is_cn:
                     new_S = _quant_per_row_s8_torch(new_S)
                 S_dict[(i, l)][e] = new_S
@@ -446,6 +458,8 @@ def run_online_5l_rust_sequential(
             if step_idx == h_sup_step:
                 h_sup = x
         x_finals[t : t + 1] = x
+        if time_end_to_end and is_skip:
+            _ = instant_head_logits(model, x.view(1, 1, D))
 
         if (not is_skip) and extra_mod is not None and len(target_streams) > 0:
             sup_proj = extra_mod.encode_sup(h_sup)
@@ -472,13 +486,16 @@ def run_online_5l_rust_sequential(
     logits = instant_head_logits(model, x_finals.view(1, n_rows, D))
     q_us = 1e6 * t_q / max(1, n_q)
     u_us = 1e6 * t_u / max(1, n_u)
+    replay_ms = 1e3 * (t_q + t_u)
     timing = {
+        "n_rows": n_rows,
         "n_query": n_q,
         "n_update": n_u,
+        "time_end_to_end": time_end_to_end,
         "query_us": q_us,
         "update_us": u_us,
         "pair_1q1u_us": q_us + u_us,
-        "anki_4q1u_us": 4.0 * q_us + u_us,
+        "replay_actual_mix_ms": replay_ms,
     }
     return logits, timing
 
@@ -554,6 +571,7 @@ def run_self_checks_and_cpu_bench(models: dict, parity_uids: list[int], picard_k
                 "bce_par": bce_par,
                 "bce_onl": bce_onl,
                 "bce_abs_diff": abs(bce_par - bce_onl),
+                "bce_rel_diff_pct": 100.0 * abs(bce_par - bce_onl) / max(abs(bce_onl), 1e-12),
             }
         print(
             f"  uid={uid} ({meta['n_rows']} rows) | "
@@ -578,31 +596,33 @@ def run_self_checks_and_cpu_bench(models: dict, parity_uids: list[int], picard_k
     ch5_cpu = copy.deepcopy(models["champ5_f32_s8"][1]).cpu().float().eval()
     ex5_cpu = copy.deepcopy(models["champ5_f32_s8"][2]).cpu().float().eval()
 
-    # Interleaved warm-up + 5 paired reps to eliminate CPU boost/thermal drift
-    run_online_5l_rust_sequential("d2_ctl", ctl6_cpu, None, b_warm, m_warm, quantize_s8=True, fp16_shift=True, device=torch.device("cpu"))
-    run_online_5l_rust_sequential("d1_cdn_shared24", ch5_cpu, ex5_cpu, b_warm, m_warm, quantize_s8=True, fp16_shift=True, device=torch.device("cpu"))
+    # Interleaved warm-up + 5 paired reps (end-to-end: embedding + blocks + writer + instant head inside per-row timer)
+    run_online_5l_rust_sequential("d2_ctl", ctl6_cpu, None, b_warm, m_warm, quantize_s8=True, fp16_shift=True, device=torch.device("cpu"), time_end_to_end=True)
+    run_online_5l_rust_sequential("d1_cdn_shared24", ch5_cpu, ex5_cpu, b_warm, m_warm, quantize_s8=True, fp16_shift=True, device=torch.device("cpu"), time_end_to_end=True)
     if d1_ctl_cpu is not None:
-        run_online_5l_rust_sequential("d1_ctl", d1_ctl_cpu, None, b_warm, m_warm, quantize_s8=True, fp16_shift=True, device=torch.device("cpu"))
+        run_online_5l_rust_sequential("d1_ctl", d1_ctl_cpu, None, b_warm, m_warm, quantize_s8=True, fp16_shift=True, device=torch.device("cpu"), time_end_to_end=True)
 
     runs_6, runs_5sr, runs_5c = [], [], []
     n_reps = 5
     for _ in range(n_reps):
-        _, t6 = run_online_5l_rust_sequential("d2_ctl", ctl6_cpu, None, b_cpu, meta, quantize_s8=True, fp16_shift=True, device=torch.device("cpu"))
+        _, t6 = run_online_5l_rust_sequential("d2_ctl", ctl6_cpu, None, b_cpu, meta, quantize_s8=True, fp16_shift=True, device=torch.device("cpu"), time_end_to_end=True)
         runs_6.append(t6)
         if d1_ctl_cpu is not None:
-            _, t5c = run_online_5l_rust_sequential("d1_ctl", d1_ctl_cpu, None, b_cpu, meta, quantize_s8=True, fp16_shift=True, device=torch.device("cpu"))
+            _, t5c = run_online_5l_rust_sequential("d1_ctl", d1_ctl_cpu, None, b_cpu, meta, quantize_s8=True, fp16_shift=True, device=torch.device("cpu"), time_end_to_end=True)
             runs_5c.append(t5c)
-        _, t5s = run_online_5l_rust_sequential("d1_cdn_shared24", ch5_cpu, ex5_cpu, b_cpu, meta, quantize_s8=True, fp16_shift=True, device=torch.device("cpu"))
+        _, t5s = run_online_5l_rust_sequential("d1_cdn_shared24", ch5_cpu, ex5_cpu, b_cpu, meta, quantize_s8=True, fp16_shift=True, device=torch.device("cpu"), time_end_to_end=True)
         runs_5sr.append(t5s)
 
     def _agg(runs):
         return {
+            "n_rows": runs[0]["n_rows"],
             "n_query": runs[0]["n_query"],
             "n_update": runs[0]["n_update"],
+            "time_end_to_end": True,
             "query_us": float(np.median([r["query_us"] for r in runs])),
             "update_us": float(np.median([r["update_us"] for r in runs])),
             "pair_1q1u_us": float(np.median([r["pair_1q1u_us"] for r in runs])),
-            "anki_4q1u_us": float(np.median([r["anki_4q1u_us"] for r in runs])),
+            "replay_actual_mix_ms": float(np.median([r["replay_actual_mix_ms"] for r in runs])),
             "all_reps": runs,
         }
 
@@ -617,6 +637,7 @@ def run_self_checks_and_cpu_bench(models: dict, parity_uids: list[int], picard_k
         "uid": parity_uids[0],
         "threads": 1,
         "reps": n_reps,
+        "note": "Single-threaded PyTorch eager FP32+s8 end-to-end (embedding+trunk+writer+instant_head); not compiled Rust timings.",
         "ctl6_d2": t_ctl6,
         "champ5_d1_cdn": t_ch5,
         "ctl5_d1": t_ctl5,
@@ -624,17 +645,17 @@ def run_self_checks_and_cpu_bench(models: dict, parity_uids: list[int], picard_k
             "query_row": _pct(t_ch5["query_us"], t_ctl6["query_us"]),
             "update_row": _pct(t_ch5["update_us"], t_ctl6["update_us"]),
             "pair_1q1u": _pct(t_ch5["pair_1q1u_us"], t_ctl6["pair_1q1u_us"]),
-            "anki_4q1u": _pct(t_ch5["anki_4q1u_us"], t_ctl6["anki_4q1u_us"]),
+            "replay_actual_mix": _pct(t_ch5["replay_actual_mix_ms"], t_ctl6["replay_actual_mix_ms"]),
         },
     }
     print(
-        f"  CPU 1-thread FP32 + s8 (500 rev = 1,000 rows, {n_reps}-rep interleaved median, PyTorch eager):\n"
+        f"  CPU 1-thread FP32 + s8 end-to-end ({t_ctl6['n_rows']} rows = {t_ctl6['n_query']} query + {t_ctl6['n_update']} update, {n_reps}-rep interleaved median, PyTorch eager):\n"
         f"    Query row   (skip=1): 6L={t_ctl6['query_us']:.1f} us | 5L+SR={t_ch5['query_us']:.1f} us ({cpu_bench['champ5_vs_ctl6_pct']['query_row']:+.1f}%)"
         + (f" | 5L_ctl={t_ctl5['query_us']:.1f} us ({_pct(t_ctl5['query_us'], t_ctl6['query_us']):+.1f}%)" if t_ctl5 else "") + "\n"
         f"    Update row  (skip=0): 6L={t_ctl6['update_us']:.1f} us | 5L+SR={t_ch5['update_us']:.1f} us ({cpu_bench['champ5_vs_ctl6_pct']['update_row']:+.1f}%)"
         + (f" | 5L_ctl={t_ctl5['update_us']:.1f} us" if t_ctl5 else "") + "\n"
         f"    1Q + 1U pair        : 6L={t_ctl6['pair_1q1u_us']:.1f} us | 5L+SR={t_ch5['pair_1q1u_us']:.1f} us ({cpu_bench['champ5_vs_ctl6_pct']['pair_1q1u']:+.1f}%)\n"
-        f"    4Q + 1U Anki review : 6L={t_ctl6['anki_4q1u_us']:.1f} us | 5L+SR={t_ch5['anki_4q1u_us']:.1f} us ({cpu_bench['champ5_vs_ctl6_pct']['anki_4q1u']:+.1f}%)",
+        f"    Actual {t_ctl6['n_query']}Q+{t_ctl6['n_update']}U replay: 6L={t_ctl6['replay_actual_mix_ms']:.1f} ms | 5L+SR={t_ch5['replay_actual_mix_ms']:.1f} ms ({cpu_bench['champ5_vs_ctl6_pct']['replay_actual_mix']:+.1f}%)",
         flush=True,
     )
 
@@ -655,10 +676,15 @@ def run_self_checks_and_cpu_bench(models: dict, parity_uids: list[int], picard_k
     torch.cuda.empty_cache()
     b0 = r_c0["bce_sum"] / r_c0["n_imm"]
     b1 = r_ch["bce_sum"] / r_ch["n_imm"]
-    print(f"  uid=4625 ({m_big['n_raw']:,} rev, {r_c0['n_imm']:,} imm) | peak_VRAM={peak_gb:.2f} GiB | w8+s8 6L={b0:.6f} 5L+SR={b1:.6f} ({100*(b1-b0)/b0:+.4f}%) | auc={r_ch['auc']:.5f}", flush=True)
+    uid4625_check = {
+        "uid": 4625, "n_raw": int(m_big["n_raw"]), "n_imm": int(r_c0["n_imm"]),
+        "peak_vram_gb": peak_gb, "w8_s8_bce_6l": b0, "w8_s8_bce_5l_sr": b1,
+        "delta_pct": 100.0 * (b1 - b0) / b0, "auc_5l_sr": r_ch["auc"],
+    }
+    print(f"  uid=4625 ({m_big['n_raw']:,} rev, {r_c0['n_imm']:,} imm) | peak_VRAM={peak_gb:.2f} GiB | w8+s8 6L={b0:.6f} 5L+SR={b1:.6f} ({uid4625_check['delta_pct']:+.4f}%) | auc={r_ch['auc']:.5f}", flush=True)
     assert 0.20 < b0 < 0.30 and 0.20 < b1 < 0.30, (b0, b1)
     assert r_ch["auc"] is not None and r_ch["auc"] > 0.70, r_ch["auc"]
-    return parity_res, cpu_bench, peak_gb
+    return parity_res, cpu_bench, uid4625_check
 
 
 def main():
@@ -743,7 +769,7 @@ def main():
         models["ctl5_w8_s8"] = ("d1_ctl", ctl5_w8, None)
         cfg_flags["ctl5_w8_s8"] = (True, True)
 
-    parity_res, cpu_bench, peak_gb = run_self_checks_and_cpu_bench(
+    parity_res, cpu_bench, uid4625_check = run_self_checks_and_cpu_bench(
         models, parity_uids, args.picard_k, device, d1_ctl_cpu=d1_ctl_cpu
     )
     if args.self_check_only:
@@ -822,9 +848,10 @@ def main():
     }
     report = {
         "provenance": prov,
-        "protocol": f"Exact Shipped Anki Rust 5L vs 6L (§4.1 f32 / §4.2 w8-pc + §7 pure FP32 math + §8.4 fp16 shift/cmix-shift + per-row K=16 s8 card+note state, FP32 deck:0, Picard K={args.picard_k})",
+        "protocol": f"PyTorch/Triton Emulation of Anki Rust Numerics 5L vs 6L (§4.1 f32 / §4.2 w8-pc + §7 pure FP32 math + §8.4 fp16 shift/cmix-shift + per-row K=16 s8 card+note state, FP32 deck:0, Picard K={args.picard_k}; not compiled Rust runtime)",
         "picard_k": args.picard_k,
-        "peak_vram_uid4625_gb": peak_gb,
+        "peak_vram_uid4625_gb": uid4625_check["peak_vram_gb"],
+        "uid4625_sanity": uid4625_check,
         "w8_quantized": {
             "ctl6_trunk_tensors": n_t6, "ctl6_trunk_params": n_p6,
             "champ5_trunk_tensors": n_t5, "champ5_trunk_params": n_p5,
