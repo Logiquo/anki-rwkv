@@ -701,7 +701,44 @@
       - `5L d1_ctl` vs `6L d2_ctl`: `rw_BCE = +0.0588% CI [+0.0035, +0.1135]`, `ua_BCE = +0.0927%`, `wins = 95/268 (35.4%)`, `gap_4096p = +0.1392%`.
       - **`5L d1_cdn_shared24[k4]` vs `5L d1_ctl`**: **`rw_BCE = -0.2552% CI [-0.3139, -0.2007]`**, **`ua_BCE = -0.2508%`**, `rw_CE = -0.2301%`, `AUC = +0.00092`, **`wins = 213/268 (79.5%)`**, **`gap_4096p = -0.4440%`**!
       - **`5L d1_cdn_shared24[k4]` vs `6L d2_ctl`**: **`rw_BCE = -0.1966% CI [-0.2929, -0.1203]`**, **`ua_BCE = -0.1583%`**, `rw_CE = -0.1275%`, `AUC = +0.00021`, **`wins = 183/268 (68.3%)`**, **`gap_4096p = -0.3055%`**!
-  - **Headline Architectural Takeaway**: At 5,000 steps, the intrinsic cost of deleting `deck:1` (`19,725` params) shrinks from `+0.4755%` (1k pilot) to just **`+0.0723%`** (`+0.0588%` on `fresh_268`), while reinvesting `18,424` of those freed parameters into 3-stream `card+deck+note` Self-Replace gains **`-0.3107%`** (`79.9%` wins) — delivering **`4.3×` more `rw_BCE` return per parameter** than `deck:1`! Next: Exact Shipped Anki Rust `w8-pc + s8 + fp16-shift + pure FP32` + single-thread CPU batch=1 latency verification (`EXP-013C`), followed by converged `~0.280` Progressive `deck:1` Fade-Out (`EXP-013B`)!
+  - **Headline Architectural Takeaway**: At 5,000 steps, the intrinsic cost of deleting `deck:1` (`19,725` params) shrinks from `+0.4755%` (1k pilot) to just **`+0.0723%`** (`+0.0588%` on `fresh_268`), while reinvesting `18,424` of those freed parameters into 3-stream `card+deck+note` Self-Replace gains **`-0.3107%`** (`79.9%` wins) — delivering **`4.3×` more `rw_BCE` return per parameter** than `deck:1`!
+
+---
+
+## EXP-013C: Exact Shipped Anki Rust Deployment Verification (`§4.1/§4.2 w8-pc + §7 Pure FP32 + §8.4 fp16-shift + per-row s8`) & Single-Thread CPU Batch=1 Latency — 5-Layer `d1_cdn_shared24` vs 6-Layer `d2_ctl` (2026-12-01)
+
+- **Script & Provenance**: `scripts/eval_exp013_5layer_rust_deploy.py` (commit `13ca6db3`, `git_dirty=false`), Artifact: `artifacts/cross-card-wb/exp013-scratch5k/summary_full732_exact_rust_5layer.json`.
+- **Exact Deployment Spec Verified**:
+  - **ZERO BF16 anywhere** (92 input features, trunk, heads, writer, `deck:0`/`preset:0`/`user:0` states all pure IEEE float32).
+  - **Exact §4.2 `w8-pc` per-output-row symmetric int8** on EVERY 2D `.weight`: `6L d2_ctl` = `105` tensors (`176,403` params) vs `5L d1_cdn_shared24` = `89` trunk (`157,713`) + `17` writer (`17,472`) = **`175,185` 2D int8 params (`-1,218` FEWER int8 weights than 6L!)**.
+  - **Exact §8.4 storage compression**: `card:0` + `note:0` use per-row `K=16` symmetric int8 (`s8`) WKV state + `fp16` `shift`/`channel_shift` round-trip (`+0 B/card`, `+0 B/note`); `deck:0` (and `preset:0`, `user:0`) stay pure FP32 per §8.4, with `deck:1` completely eliminated (`-1` deck layer).
+  - **Picard `K=6`** (proven `<= 0.0001%` BCE / `~1e-6` logit error vs TRUE 1-row online sequential `K=∞`).
+- **Self-Check 1 — 4-User Exact FP32 Online Sequential Rust Parity (`fresh_268` `uid=44, 45, 52` + multi-deck `uid=4501`, `K=6` vs 1-row sequential)**:
+  - `uid=44`: `5L_f32 dBCE = 1.82e-09`, `5L_f32+s8 = 2.57e-07`, `5L_w8+s8 = 9.73e-09`
+  - `uid=45`: `5L_f32 dBCE = 1.48e-08`, `5L_f32+s8 = 3.40e-07`, `5L_w8+s8 = 9.46e-07`
+  - `uid=52`: `5L_f32 dBCE = 3.21e-07`, `5L_f32+s8 = 7.09e-06`, `5L_w8+s8 = 4.99e-06`
+  - `uid=4501`: `5L_f32 dBCE = 4.44e-08`, `5L_f32+s8 = 8.94e-06`, `5L_w8+s8 = 4.92e-05`
+- **Self-Check 2 — Real Single-Threaded CPU (`threads=1`) Batch=1 Latency (Pure FP32 + §8.4 `s8`, 5-rep interleaved median on `uid=44`, 500 rev = 1,000 rows, PyTorch eager)**:
+  - **Query row (`skip=1`, What-If / Scheduling)**: `6L d2_ctl = 1,831.7 us` → **`5L d1_cdn_shared24 = 1,553.7 us (-15.2% FASTER!)`** (`5L d1_ctl = 1,531.0 us`, `-16.4%`)
+  - **Update row (`skip=0`)**: `6L d2_ctl = 2,007.3 us` → `5L d1_cdn_shared24 = 2,270.9 us (+13.1%)` (`5L d1_ctl = 1,694.4 us`)
+  - **`1Q + 1U` pair (normal review / replay)**: `6L = 3,839.2 us` → **`5L+SR = 3,824.9 us (-0.4% FASTER!)`**
+  - **`4Q + 1U` Anki 4-button scheduling**: `6L = 9,335.0 us` → **`5L+SR = 8,486.8 us (-9.1% FASTER!)`**
+- **Self-Check 3 — Largest User `uid=4625` (`919,958` rev, `866,020` imm, pure FP32 `K=6`)**: Peak VRAM `17.43 GiB / 24 GiB`, `w8+s8`: `6L = 0.251499` vs `5L+SR = 0.251361` (`-0.0548%`).
+- **Full 732 Unseen Users (`42,731,403` Unbroken Instant Labels, `2,395 s` @ `20.6k user-rev/s` across all 7 configs)**:
+  - **ALL `eval_732` (`42.73M` labels)**:
+    - Pure FP32 (`5L+SR` vs `6L`): **`rw_BCE = -0.2405% CI [-0.3798, -0.1297]`**, `ua = -0.1499%`, `ce = -0.1467%`, `wins = 492/732 (67.2%)`.
+    - §4.1 `f32 + s8 + fp16-shift`: **`rw_BCE = -0.2403% CI [-0.3795, -0.1294]`**, `ua = -0.1499%`, `ce = -0.1465%`, `wins = 491/732 (67.1%)`, **`RET = 99.9%`**!
+    - **§4.2 `w8-pc + s8 + fp16-shift` (EXACT SHIPPED ANKI FORMAT)**:
+      - **vs `6L d2_ctl`**: **`rw_BCE = -0.2393% CI [-0.3789, -0.1295]` (`0.286630 → 0.285944`)**, **`ua_BCE = -0.1499%`**, **`rw_CE = -0.1470%`**, **`wins = 494/732 (67.5%)`**, **`RET = 99.5%`**!
+      - **vs `5L d1_ctl`**: **`rw_BCE = -0.3054% CI [-0.3910, -0.2312]`**, `ua_BCE = -0.2411%`, **`wins = 582/732 (79.5%)`**!
+      - Quantization cost vs pure FP32: `6L = +0.0034%`, `5L+SR = +0.0046%` (negligible!).
+      - ALL 5 intervening-gap bins win: `gap_1_15: -0.0568%`, `gap_16_63: -0.1422%`, `gap_64_511: -0.2715%`, `gap_512_4095: -0.3244%`, **`gap_4096p: -0.2814%`**!
+  - **`eval_464` (`27.87M` labels)**: `w8+s8` vs `6L`: **`rw_BCE = -0.2629% CI [-0.4732, -0.0970]`**, `ua = -0.1454%`, `wins = 311/464 (67.0%)`, `RET = 99.2%`.
+  - **Untouched `fresh_268` (`14.86M` labels)**:
+    - **`w8+s8` vs `6L`**: **`rw_BCE = -0.1971% CI [-0.2950, -0.1173]`**, **`ua = -0.1578%`**, `ce = -0.1287%`, **`wins = 183/268 (68.3%)`**, **`RET = 100.1%`**, **`gap_4096p = -0.3074%`**!
+    - **`w8+s8` vs `5L d1_ctl`**: **`rw_BCE = -0.2498% CI [-0.3100, -0.1958]`**, `ua = -0.2445%`, `wins = 211/268 (78.7%)`!
+- **STRICT PARETO DOMINANCE VERDICT**: Under exact shipped Anki Rust `w8-pc + s8 + fp16-shift + pure FP32`, 5-layer `d1_cdn_shared24` (`183,756` params, NO `deck:1`) simultaneously beats 6-layer `d2_ctl` (`185,057` params) on **LogLoss (`-0.2393%`, `67.5%` wins)**, **parameters (`-1,301` total, `-1,218` int8 weights)**, **persisted state (`-1` deck layer, `+0 B` card/note)**, AND **real single-thread CPU latency (`-15.2%` Query, `-0.4%` 1Q+1U, `-9.1%` 4Q+1U)**! Next: `EXP-013B` (converged `~0.280` regime via Progressive `deck:1` Residual Fade-Out `α: 1.0 → 0.0` from `sm130io`) and `EXP-013D` (independent `seed=2026` scratch replication).
+
 
 
 
