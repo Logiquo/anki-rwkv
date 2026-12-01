@@ -227,11 +227,25 @@ class FullMultiStreamWriterV2(nn.Module):
         return self.writers[stream_name](h_sup_ans, h_stream_ans, force_zero_gate=force_zero_gate)
 
 
+def build_fade_d1_block(ckpt_path: Path, device: torch.device):
+    """Build frozen pretrained 6L `deck:1` block (`rwkv_modules.1.blocks.1`) in BF16 for progressive fade-out."""
+    raw_sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    m6_fp32 = variants.build("w64-c1-d2p1u1").float()
+    m6_fp32.load_state_dict(raw_sd, strict=True)
+    m6 = variants.build("w64-c1-d2p1u1").to(device).selective_cast(torch.bfloat16)
+    m6.copy_downcast_(m6_fp32.to(device), dtype=torch.bfloat16)
+    blk = m6.rwkv_modules[1].blocks[1]
+    blk.eval()
+    for p in blk.parameters():
+        p.requires_grad_(False)
+    return blk
+
+
 def build_5l_arm(arm_name: str, init_mode: str, ckpt_path: Path, device: torch.device, seed: int = 2025):
     spec = ARM_SPECS[arm_name]
     torch.manual_seed(seed)
     master = variants.build(spec["arch"]).float()
-    if init_mode == "warm":
+    if init_mode in ("warm", "fade"):
         raw_sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         if spec["arch"] == "w64-c1-d2p1u1":
             master.load_state_dict(raw_sd, strict=True)
@@ -348,6 +362,8 @@ def forward_5l_arm(
     picard_k: int = 3,
     unroll_grad_passes: int = 2,
     force_zero_gate: bool = False,
+    fade_d1_blk=None,
+    fade_alpha: float = 0.0,
 ):
     spec = ARM_SPECS[arm_name]
     target_streams = spec["streams"]
@@ -360,6 +376,24 @@ def forward_5l_arm(
     n_canon = batch_start.size(0)
     D = model.d_model
     fg, fs, fp, ft = reanchor_stream_maps(batch, n_canon, device)
+
+    def _apply_fade_d1(x_in_canon, v0s_deck):
+        if fade_d1_blk is None or fade_alpha <= 0.0:
+            return x_in_canon
+        outs_d1 = []
+        for s_d1, xs_d1 in enumerate(x_in_canon.index_select(0, fg[1]).split(fs[1])):
+            L_d1 = batch.sub_gather_lens[1][s_d1]
+            xin_d1 = xs_d1.view(-1, L_d1, D)
+            xo_d1, _ = fade_d1_blk.forward(
+                xin_d1, v0s_deck[s_d1],
+                batch.time_shift_selects[1][s_d1].view(-1, L_d1),
+                batch.skips[1][s_d1].view(-1, L_d1),
+            )
+            outs_d1.append(xo_d1.reshape(-1, D))
+        x_d1 = x_in_canon.index_copy(0, ft[1], torch.cat(outs_d1).index_select(0, fp[1]))
+        if fade_alpha >= 1.0:
+            return x_d1
+        return x_in_canon + fade_alpha * (x_d1 - x_in_canon)
 
     # Pure control path (no writers at all)
     if not target_streams:
@@ -379,6 +413,7 @@ def forward_5l_arm(
                 )
                 outs.append(xo.reshape(-1, D))
             x = x.index_copy(0, ft[i], torch.cat(outs).index_select(0, fp[i]))
+        x = _apply_fade_d1(x, v0s[1])
         return instant_head_logits(model, x.view(batch.num_data, -1, D)), {}
 
     ans_rows = meta["ans_rows"].to(device)
@@ -505,6 +540,8 @@ def forward_5l_arm(
                 h_sup_cur = x
                 if not need_final:
                     break
+        if need_final:
+            x = _apply_fade_d1(x, v0s[1])
         out_state = (h_sup_cur,) + tuple(captured[s] for s in target_streams)
         return out_state, (x if need_final else None), stats
 
@@ -632,6 +669,20 @@ def run_self_checks(arm_name: str, init_mode: str, ckpt_path: Path, device: torc
         z_diff = float((lg_ctl.float() - lg_z.float()).abs().max().item())
         print(f"  [1] Zero-gate init parity vs {ctl_arm}: max_diff={z_diff:.3e}", flush=True)
         assert z_diff == 0.0, f"Zero-gate parity failed: {z_diff}"
+
+        if init_mode == "fade":
+            assert ARM_SPECS[arm_name]["arch"] == "w64-c1-d1p1u1" and ARM_SPECS[arm_name].get("layer_steps") is None
+            fade_d1 = build_fade_d1_block(ckpt_path, device)
+            _, m6_ref, _ = build_5l_arm("d2_ctl", "warm", ckpt_path, device, seed=2025)
+            m6_ref.eval()
+            lg_6ref, _ = forward_5l_arm("d2_ctl", m6_ref, None, b_gpu, md, picard_k=1)
+            lg_a1, _ = forward_5l_arm(arm_name, model, extra_mod, b_gpu, md, picard_k=3, force_zero_gate=True, fade_d1_blk=fade_d1, fade_alpha=1.0)
+            lg_a0, _ = forward_5l_arm(arm_name, model, extra_mod, b_gpu, md, picard_k=3, force_zero_gate=True, fade_d1_blk=fade_d1, fade_alpha=0.0)
+            d_a1 = float((lg_6ref.float() - lg_a1.float()).abs().max().item())
+            d_a0 = float((lg_ctl.float() - lg_a0.float()).abs().max().item())
+            print(f"  [1b] Fade parity: alpha=1.0 vs 6L sm130io={d_a1:.3e} | alpha=0.0 vs 5L {ctl_arm}={d_a0:.3e}", flush=True)
+            assert d_a1 == 0.0 and d_a0 == 0.0, (d_a1, d_a0)
+            del fade_d1, m6_ref
 
         # 2) Strict causality: half-seq prefix + same-review answer -> query
         n_rows = b_gpu.start.size(0)
@@ -807,7 +858,8 @@ def _wsd_mult(step: int, total_steps: int, warmup_steps: int = 20, decay_start_f
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm", choices=list(ARM_SPECS.keys()), required=True)
-    ap.add_argument("--init-mode", choices=["warm", "scratch"], default="warm")
+    ap.add_argument("--init-mode", choices=["warm", "scratch", "fade"], default="warm")
+    ap.add_argument("--fade-users", type=int, default=2000)
     ap.add_argument("--out", required=True)
     ap.add_argument("--ckpt", default=str(DEFAULT_CKPT))
     ap.add_argument("--train-pool", choices=["screen_train", "gate_train"], default="screen_train")
@@ -961,6 +1013,112 @@ def main():
             print(f"=== TRAIN WARM-START {args.arm} (PhA={args.phase_a_users}u, PhB={args.phase_b_users}u) ===", flush=True)
             _run_warm_phase("A", users_a, False, args.lr_new, args.lr_head, 0.0)
             _run_warm_phase("B", users_b, True, args.lr_new * 0.5, args.lr_head * 0.5, args.lr_trunk)
+
+        elif args.init_mode == "fade":
+            # Progressive deck:1 residual fade-out (alpha: 1.0 -> 0.0 over first fade_users, then strictly alpha=0.0 pure 5L!)
+            order_f = list(train_pool)
+            rng.shuffle(order_f)
+            ulist = order_f[: args.phase_b_users]
+            fade_d1_blk = build_fade_d1_block(Path(args.ckpt), device)
+
+            head_params = [p for n, p in master.named_parameters() if ("head" in n or "prehead" in n)]
+            head_ids = {id(p) for p in head_params}
+            trunk_params = [p for p in master.parameters() if id(p) not in head_ids]
+            new_params = list(extra_mod.parameters()) if extra_mod is not None else []
+
+            groups = [{"params": head_params, "lr": args.lr_head, "weight_decay": 0.01}]
+            base_lrs = [args.lr_head]
+            if new_params:
+                groups.append({"params": new_params, "lr": args.lr_new, "weight_decay": 0.01})
+                base_lrs.append(args.lr_new)
+            groups.append({"params": trunk_params, "lr": args.lr_trunk, "weight_decay": 0.01})
+            base_lrs.append(args.lr_trunk)
+            opt = torch.optim.AdamW(groups, betas=(0.9, 0.99), eps=1e-8)
+
+            total_steps = max(1, len(ulist) // args.accum_users)
+            fade_steps = max(1, min(total_steps - 1, args.fade_users // args.accum_users))
+            pure5_steps = max(1, total_steps - fade_steps)
+            print(
+                f"=== TRAIN PROGRESSIVE FADE-OUT {args.arm} ({len(ulist)}u, fade_steps={fade_steps} [alpha 1->0], "
+                f"pure5_steps={pure5_steps} [alpha==0], lrs=head:{args.lr_head}/new:{args.lr_new}/trunk:{args.lr_trunk}) ===",
+                flush=True,
+            )
+
+            step = 0
+            acc_cnt = 0
+            acc_bce = 0.0
+            last_st = {}
+            opt.zero_grad(set_to_none=True)
+            all_p = head_params + new_params + trunk_params
+            jobs = [(u, args.max_train_reviews, args.seed + 200000) for u in ulist]
+            with ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
+                for u_idx, item in enumerate(prefetch_map(pool, _worker_load_user_5l, jobs, depth=args.workers), 1):
+                    if item is None:
+                        continue
+                    b_cpu, md = item
+                    train_raw += md["n_raw"]
+                    batch = b_cpu.to(device)
+                    del b_cpu
+                    model.train()
+                    if extra_mod is not None:
+                        extra_mod.train()
+
+                    if step < fade_steps:
+                        alpha = 0.5 * (1.0 + math.cos(math.pi * step / fade_steps))
+                        cur_d1 = fade_d1_blk
+                    else:
+                        alpha = 0.0
+                        cur_d1 = None
+
+                    logits, st = forward_5l_arm(
+                        args.arm, model, extra_mod, batch, md,
+                        picard_k=args.picard_k, unroll_grad_passes=args.unroll_grad_passes,
+                        fade_d1_blk=cur_d1, fade_alpha=alpha,
+                    )
+                    loss, bce_val, n_imm = compute_instant_losses(logits, batch.labels)
+                    if n_imm > 0:
+                        (loss / args.accum_users).backward()
+                    acc_bce += float(bce_val.item())
+                    last_st = st
+                    acc_cnt += 1
+                    del logits, batch, loss
+
+                    if acc_cnt >= args.accum_users or u_idx == len(ulist):
+                        for pm, pb in zip(master.parameters(), model.parameters()):
+                            if pb.grad is not None:
+                                pm.grad = pb.grad.float()
+                                pb.grad = None
+                        torch.nn.utils.clip_grad_norm_(all_p, 1.0)
+                        if step < 20:
+                            mult = (step + 1) / 20.0
+                        elif step < fade_steps:
+                            mult = 1.0
+                        else:
+                            prog = (step - fade_steps) / pure5_steps
+                            mult = 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+                        for g, blr in zip(opt.param_groups, base_lrs):
+                            g["lr"] = blr * mult
+                        opt.step()
+                        opt.zero_grad(set_to_none=True)
+                        model.copy_downcast_(master, dtype=torch.bfloat16)
+                        step += 1
+                        acc_cnt = 0
+                        if step % 100 == 0 or u_idx == len(ulist):
+                            dt = time.perf_counter() - t_tr0
+                            print(
+                                f"  [{args.arm} FADE {u_idx}/{len(ulist)} step={step}/{total_steps} | "
+                                f"{train_raw/max(dt,1e-6):,.0f} rev/s | alpha={alpha:.3f} mult={mult:.3f}] "
+                                f"bce={acc_bce/max(1,args.accum_users):.5f} st={last_st}",
+                                flush=True,
+                            )
+                        acc_bce = 0.0
+                        if u_idx % 1000 == 0:
+                            torch.save(
+                                {"arm": args.arm, "init_mode": args.init_mode, "master": master.state_dict(),
+                                 "extra_mod": extra_mod.state_dict() if extra_mod is not None else None, "args": vars(args)},
+                                out_dir / f"{args.arm}_{args.init_mode}_s{args.seed}_latest.pth",
+                            )
+            del fade_d1_blk
 
         else:
             # FROM-SCRATCH training using exact upstream hybrid Muon + AdamW + WSD one_minus_sin!
