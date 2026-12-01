@@ -643,6 +643,11 @@
   1. `d1_deck_last_ctl` (5 layers reordered `card:0 → note:0 → preset:0 → user:0 → deck:0`, `165,332` params, ZERO `deck:1`, ZERO writeback — puts `deck:0` + its `channel_mixer` AFTER `user:0` right before `Head`!).
   2. `d1_cdn_shared24` (standard-order 5 layers + 3-stream `card+deck+note` Self-Replace, `183,756` params < 6L!).
   3. `d1_deck_last_cn_shared32` (reordered 5 layers `card:0 → note:0 → preset:0 → user:0 → deck:0` + 2-stream `card+note` Self-Replace from post-`deck:0`, **`182,980` params < 6L!**).
+- **Arm 12c — `d1_deck_last_ctl` (Scratch Reordered 5-Layer `card:0 → note:0 → preset:0 → user:0 → deck:0`, `165,332` params, ZERO writeback, `690.7 s` @ `156.6k rev/s`)**:
+  - `eval_464` (`27,867,663` labels): `rw_BCE = 0.289420`, `ua_BCE = 0.284473`, `rw_CE = 0.553183`, `ua_AUC = 0.82845`.
+  - **vs Matched Scratch 6-Layer `d2_ctl`**: **`rw_BCE = +0.3494% CI [+0.2303, +0.5012]`**, `ua_BCE = +0.1686%`, `rw_CE = +0.4609%`, `AUC = -0.00149`, `wins = 159/464 (34.3%)` (`gap_1_15: +0.212%`, `gap_16_63: +0.174%`, `gap_4096p: +0.514%`).
+  - **FREE `-0.126 pp` Reordering Gain vs Standard 5-Layer `d1_ctl` (`0.289784 → 0.289420`)**: Moving `deck:0` (and its `channel_mixer`) AFTER `user:0` eliminates **`26.5%`** of the 5L-vs-6L `rw_BCE` gap, **`35.0%`** of the `ua_BCE` gap, and **`43–55%`** of the short-gap (`gap_1_63`) gap for **ZERO extra parameters, ZERO extra state, and ZERO compute**!
+
 
 
 
