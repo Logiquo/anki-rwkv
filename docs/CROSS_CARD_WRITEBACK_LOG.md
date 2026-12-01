@@ -689,6 +689,20 @@
       - `K=6`: `mean = 2.6e-6 ~ 1.6e-5`, `|dBCE| <= 0.0001%`;
       - **`K=8`: `mean = 3.2e-7 ~ 5.6e-7`, `max = 2.6e-6 ~ 1.2e-5`, `dBCE = 0.0000%` (exact FP32 fixed point on all 6 users!)**.
     - Full unbroken histories up to `920k` reviews (`uid=4501, 111, 4922, 4625, 1601`, `7–267 decks`, up to `130k+ rev/deck`): `K=4 → K=16` max drift is only `-0.011%` (slightly BETTER at `K=16` on `uid=4922`), and `K=8 → K=16` is flat within `<= 0.0019%` on ALL 5 users (`uid=4625` 920k rev: `0.251325 → 0.251329`, `4e-6` diff!). Confirms 3-stream `card+deck+note` feedback is a global contraction mapping (`ρ ≈ 0.11`), and `K=6` matches true Anki Rust online execution to `<= 0.0001%` BCE!
+- **Arm 13c — `d1_ctl` (Scratch Stock 5-Layer `w64-c1-d1p1u1`, NO `deck:1`, NO Writeback, `165,332` params, `1,728.0 s` @ `157.0k rev/s`, `git_commit=9c139748`, `git_dirty=false`)**:
+  - Artifact: `artifacts/cross-card-wb/exp013-scratch5k/summary_d1_ctl_scratch_eval_732_s2025.json`.
+  - **100% Unbroken `eval_732` (`42,731,403` labels)**: `rw_BCE = 0.286825`, `ua_BCE = 0.276624`, `rw_CE = 0.548581`, `ua_AUC = 0.83705`.
+  - **Complete 3-Way 5,000-Step From-Scratch Comparison Table (`gate_train` 5,000u, `s2025`, `42.73M` unbroken labels)**:
+    - **ALL `eval_732` (732 users)**:
+      - `5L d1_ctl` (`165.3k`) vs `6L d2_ctl` (`185.1k`): `rw_BCE = +0.0723% CI [+0.0098, +0.1247]`, `ua_BCE = +0.0976%`, `rw_CE = +0.0931%`, `AUC = -0.00050`, `wins = 260/732 (35.5%)`, `gap_4096p = +0.1113%`.
+      - **`5L d1_cdn_shared24[k4]` (`183.8k`) vs `5L d1_ctl` (`165.3k`)**: **`rw_BCE = -0.3107% CI [-0.3965, -0.2357]`**, **`ua_BCE = -0.2474% CI [-0.2744, -0.2200]`**, **`rw_CE = -0.2385%`**, **`AUC = +0.00121`**, **`wins = 585/732 (79.9%)`**, **`gap_4096p = -0.3871%`**!
+      - **`5L d1_cdn_shared24[k4]` (`183.8k`) vs `6L d2_ctl` (`185.1k`)**: **`rw_BCE = -0.2386% CI [-0.3781, -0.1289]`**, **`ua_BCE = -0.1500% CI [-0.1801, -0.1199]`**, **`rw_CE = -0.1457%`**, **`AUC = +0.00071`**, **`wins = 495/732 (67.6%)`**, **`gap_4096p = -0.2763%`**!
+    - **Untouched `fresh_268` (268 users)**:
+      - `5L d1_ctl` vs `6L d2_ctl`: `rw_BCE = +0.0588% CI [+0.0035, +0.1135]`, `ua_BCE = +0.0927%`, `wins = 95/268 (35.4%)`, `gap_4096p = +0.1392%`.
+      - **`5L d1_cdn_shared24[k4]` vs `5L d1_ctl`**: **`rw_BCE = -0.2552% CI [-0.3139, -0.2007]`**, **`ua_BCE = -0.2508%`**, `rw_CE = -0.2301%`, `AUC = +0.00092`, **`wins = 213/268 (79.5%)`**, **`gap_4096p = -0.4440%`**!
+      - **`5L d1_cdn_shared24[k4]` vs `6L d2_ctl`**: **`rw_BCE = -0.1966% CI [-0.2929, -0.1203]`**, **`ua_BCE = -0.1583%`**, `rw_CE = -0.1275%`, `AUC = +0.00021`, **`wins = 183/268 (68.3%)`**, **`gap_4096p = -0.3055%`**!
+  - **Headline Architectural Takeaway**: At 5,000 steps, the intrinsic cost of deleting `deck:1` (`19,725` params) shrinks from `+0.4755%` (1k pilot) to just **`+0.0723%`** (`+0.0588%` on `fresh_268`), while reinvesting `18,424` of those freed parameters into 3-stream `card+deck+note` Self-Replace gains **`-0.3107%`** (`79.9%` wins) — delivering **`4.3×` more `rw_BCE` return per parameter** than `deck:1`! Next: Exact Shipped Anki Rust `w8-pc + s8 + fp16-shift + pure FP32` + single-thread CPU batch=1 latency verification (`EXP-013C`), followed by converged `~0.280` Progressive `deck:1` Fade-Out (`EXP-013B`)!
+
 
 
 
