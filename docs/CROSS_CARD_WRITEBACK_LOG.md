@@ -661,7 +661,19 @@
     - **`wins = 256/464 (55.2%)` — ALREADY BEATS 6-LAYER `d2_ctl` ON MAJORITY OF USERS!**
     - **`rw_BCE = +0.0444% CI [-0.0753, +0.2146]`** (statistically indistinguishable tie; **eliminates `90.7%` of the `+0.4755%` 5L deficit**; `gap_512_4095 = -0.0126%` BEATS 6L; `gap_4096p = +0.0598%`, eliminating `90.0%` of the `+0.5960%` long-gap deficit!).
     - **Multi-deck Outlier Proof**: On `uid=4501` (`69 decks, 2 presets, 600k rev`), where `d1_ctl` got crushed by `+4.84%` and `d1_deck_last_cn` blew up `+6.23%`, **`d1_cdn_shared24` FLIPPED it to `-1.12%` BETTER than 6-layer `d2_ctl` (`0.21174` vs `0.21413`)!** On `uid=1479` (`860k` rev), it flipped `+0.51%` to **`-0.48%` BETTER than 6L `d2_ctl`**! Across 462/464 users (excl. `4501+4922`), `rw_BCE = -0.0071%` (already beating 6L!).
-- **Key Architectural Conclusion from `EXP-012` Pilot**: Keeping `deck:0` at Step 1 AND writing `h_sup` (post-`user:0`) back into **all three** lower streams (`card:0 + deck:0 + note:0`) is decisively superior to moving `deck:0` last (`+0.044%` vs `+0.270%`), because `note:0 → preset:0 → user:0` ALL get to read `deck:0`'s updated top-down memory on Query rows while `h_sup` stays clean & supervised! Next: **`EXP-013A` — 5,000-step converged from-scratch showdown (`gate_train` 5,000u, `accum_users=1`, `298M` reviews) on ALL 732 unseen users (`42.73M` labels)!**
+- **Key Architectural Conclusion from `EXP-012` Pilot**: Keeping `deck:0` at Step 1 AND writing `h_sup` (post-`user:0`) back into **all three** lower streams (`card:0 + deck:0 + note:0`) is decisively superior to moving `deck:0` last (`+0.044%` vs `+0.270%`), because `note:0 → preset:0 → user:0` ALL get to read `deck:0`'s updated top-down memory on Query rows while `h_sup` stays clean & supervised! Next: **`EXP-013A` — 5,000-step converged from-scratch showdown (`gate_train` 5,000u, `accum_users=1`, `271.4M` capped raw reviews) on ALL 732 unseen users (`42.73M` labels)!**
+
+---
+
+## EXP-013A: 5,000-Step From-Scratch Showdown (`gate_train` 5,000u, `accum_users=1`, `eval_732` 42.73M Labels) — 6-Layer `d2_ctl` vs 5-Layer `d1_cdn_shared24` (2026-12-01)
+
+- **Protocol**: True random initialization (`seed=2025`, `git_commit=6bf57455`, `git_dirty=false`), `gate_train` 5,000 unseen users (`271,351,222` raw reviews with `max_train_reviews=163,840`, `5,000` `Muon 2.5e-3 + AdamW 7e-4` WSD updates, `accum_users=1`, `warmup=20, decay_start=0.70, one_minus_sin → 0`), evaluated on 100% unbroken `eval_732` (`42,731,403` labels = `eval_464` + untouched `fresh_268`).
+- **Arm 13a — `d2_ctl` (Scratch Stock 6-Layer `w64-c1-d2p1u1`, `185,057` params, `1,833.2 s` @ `148.0k rev/s`, `eval_seconds = 387.6 s`)**:
+  - Artifact: `artifacts/cross-card-wb/exp013-scratch5k/summary_d2_ctl_scratch_eval_732_s2025.json`.
+  - **100% Unbroken `eval_732` (`42,731,403` labels)**: `rw_BCE = 0.286618`, `ua_BCE = 0.276354`, `rw_CE = 0.548071`, `ua_AUC = 0.83755`.
+  - **vs Multi-Epoch Pretrained 6L `sm130io` (`0.280566`)**: `rw_BCE = +2.1570% CI [+1.9585, +2.3890]`, `ua_BCE = +1.8676%`, `rw_CE = +2.5777%`, `ua_AUC = -0.00805`, `wins = 3/732 (0.4%)` (`gap_1_15: +1.969%`, `gap_16_63: +1.984%`, `gap_64_511: +2.191%`, `gap_512_4095: +2.057%`, `gap_4096p: +2.555%`).
+  - **Convergence Progress**: Scaling from 1,000 updates (`screen_train`, `accum_users=2`) to 5,000 updates (`gate_train`, `accum_users=1`) cuts the scratch-vs-pretrained gap by more than half (`+4.76% → +2.16%`), establishing a strong converged 6-layer reference for Arm 13b (`d1_cdn_shared24`, `183,756` params, currently training).
+
 
 
 
