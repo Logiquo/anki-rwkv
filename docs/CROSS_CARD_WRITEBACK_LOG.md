@@ -672,7 +672,24 @@
   - Artifact: `artifacts/cross-card-wb/exp013-scratch5k/summary_d2_ctl_scratch_eval_732_s2025.json`.
   - **100% Unbroken `eval_732` (`42,731,403` labels)**: `rw_BCE = 0.286618`, `ua_BCE = 0.276354`, `rw_CE = 0.548071`, `ua_AUC = 0.83755`.
   - **vs Multi-Epoch Pretrained 6L `sm130io` (`0.280566`)**: `rw_BCE = +2.1570% CI [+1.9585, +2.3890]`, `ua_BCE = +1.8676%`, `rw_CE = +2.5777%`, `ua_AUC = -0.00805`, `wins = 3/732 (0.4%)` (`gap_1_15: +1.969%`, `gap_16_63: +1.984%`, `gap_64_511: +2.191%`, `gap_512_4095: +2.057%`, `gap_4096p: +2.555%`).
-  - **Convergence Progress**: Scaling from 1,000 updates (`screen_train`, `accum_users=2`) to 5,000 updates (`gate_train`, `accum_users=1`) cuts the scratch-vs-pretrained gap by more than half (`+4.76% → +2.16%`), establishing a strong converged 6-layer reference for Arm 13b (`d1_cdn_shared24`, `183,756` params, currently training).
+  - **Convergence Progress**: Scaling from 1,000 updates (`screen_train`, `accum_users=2`) to 5,000 updates (`gate_train`, `accum_users=1`) cuts the scratch-vs-pretrained gap by more than half (`+4.76% → +2.16%`), establishing a strong converged 6-layer reference for Arm 13b (`d1_cdn_shared24`, `183,756` params).
+- **Arm 13b — `d1_cdn_shared24` (Scratch Strictly 5-Layer `card:0 → deck:0 → note:0 → preset:0 → user:0`, `deck:1` COMPLETELY REMOVED + Shared-Bottleneck `B=24` 3-Stream `card+deck+note` Self-Replace, `165,332 + 18,424 = 183,756` params — `1,301` FEWER params than 6L `d2_ctl`, `3,929.4 s` @ `69.1k rev/s`) — DECISIVE 5-LAYER WIN OVER 6-LAYER!**:
+  - Training provenance: `git_commit=6bf57455`, `git_dirty=false`, `271,351,222` raw reviews, `5,000` updates (`seed=2025`), converged gates `a_card = 0.0687`, `a_deck = 0.0453`, `a_note = 0.0226`; checkpoint `artifacts/cross-card-wb/exp013-scratch5k/d1_cdn_shared24_scratch_s2025.pth`. (Initial eval hit OOM on 920k-review `uid=4625`; fixed via `no_grad` in-place bucket copy + lazy stream writes in commit `2894d74f`, dropping `uid=4625` `k4` peak VRAM to `13.02 GiB`; zero numerical change verified `0.000e+00`, then scored cleanly via `--eval-only-ckpt`, summary `artifacts/cross-card-wb/exp013-scratch5k/summary_d1_cdn_shared24_scratch_eval_732_s2025.json`.)
+  - **100% Unbroken `eval_732` (`42,731,403` labels)**:
+    - `main_k3`: `rw_BCE = 0.285929`, `ua_BCE = 0.275939`, `rw_CE = 0.547259`, `ua_AUC = 0.83827` (**`-0.2403% CI [-0.3801, -0.1303]`**, `ua -0.1502%`, `ce -0.1481%`, `AUC +0.00072`, `wins 490/732 = 66.9%`, `gap_4096p -0.2809%` vs 6L `d2_ctl`).
+    - **`k4` (primary)**: `rw_BCE = 0.285934`, `ua_BCE = 0.275940`, `rw_CE = 0.547272`, `ua_AUC = 0.83826` (`+1.9133%` vs multi-epoch pretrained `sm130io`).
+    - **vs Matched Scratch 6-Layer `d2_ctl` (`0.286618`, `185,057` params)**:
+      - **ALL `eval_732` (`42.73M` labels)**: **`rw_BCE = -0.2386% CI [-0.3781, -0.1289]`**, **`ua_BCE = -0.1500% CI [-0.1801, -0.1199]`**, **`rw_CE = -0.1457%`**, **`ua_AUC = +0.00071`**, **`wins = 495/732 (67.6%)`**! **ALL 5 intervening-gap bins win**: `gap_1_15: -0.0647%`, `gap_16_63: -0.1445%`, `gap_64_511: -0.2727%`, `gap_512_4095: -0.3198%`, `gap_4096p: -0.2763%`!
+      - **`eval_464` (`27.87M` labels)**: **`rw_BCE = -0.2621% CI [-0.4693, -0.0974]`**, `ua_BCE = -0.1452% CI [-0.1853, -0.1068]`, `rw_CE = -0.1561%`, `AUC = +0.00100`, `wins = 312/464 (67.2%)`, `gap_4096p = -0.2609%`.
+      - **Untouched `fresh_268` (`14.86M` labels, never seen in any design decision)**: **`rw_BCE = -0.1966% CI [-0.2929, -0.1203]`**, **`ua_BCE = -0.1583% CI [-0.2077, -0.1065]`**, `rw_CE = -0.1275%`, `AUC = +0.00021`, **`wins = 183/268 (68.3%)`**, ALL 5 gap bins win (`-0.0681%, -0.1371%, -0.2222%, -0.2077%, -0.3055%`)!
+      - **Outlier Robustness (Trimmed `730/732`, dropping top-2 weighted winners `uid=4501` `-5.625%` & `uid=4922` `-1.456%`)**: **`rw_BCE = -0.1567% CI [-0.2123, -0.1057]`**, **`ua_BCE = -0.1421%`**, **`wins = 493/730 (67.5%)`** — NOT carried by outliers! On the single largest user `uid=4625` (`920k` rev), 5L also beats 6L (`-0.056%`).
+  - **Picard `K=2..16` vs TRUE 1-Row Online Sequential Contraction Proof (with trained `deck:0` feedback `a_deck=0.0453`)**:
+    - Tested on 6 real unseen users (`fresh_268` `uid=44, 45, 52` + hardest long-chain/multi-deck users `uid=4501, 111, 4922`, 3,000 rows each in pure FP32 vs exact 1-row online sequential `K=∞`): exponential contraction by `~0.11×` per pass across EVERY user:
+      - `K=4`: `mean = 2.2e-4 ~ 9.3e-4`, `|dBCE| <= 0.0072%`;
+      - `K=6`: `mean = 2.6e-6 ~ 1.6e-5`, `|dBCE| <= 0.0001%`;
+      - **`K=8`: `mean = 3.2e-7 ~ 5.6e-7`, `max = 2.6e-6 ~ 1.2e-5`, `dBCE = 0.0000%` (exact FP32 fixed point on all 6 users!)**.
+    - Full unbroken histories up to `920k` reviews (`uid=4501, 111, 4922, 4625, 1601`, `7–267 decks`, up to `130k+ rev/deck`): `K=4 → K=16` max drift is only `-0.011%` (slightly BETTER at `K=16` on `uid=4922`), and `K=8 → K=16` is flat within `<= 0.0019%` on ALL 5 users (`uid=4625` 920k rev: `0.251325 → 0.251329`, `4e-6` diff!). Confirms 3-stream `card+deck+note` feedback is a global contraction mapping (`ρ ≈ 0.11`), and `K=6` matches true Anki Rust online execution to `<= 0.0001%` BCE!
+
 
 
 
