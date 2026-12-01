@@ -749,7 +749,20 @@
   - **100% Unbroken `eval_732` (`42,731,403` labels)**: `rw_BCE = 0.281406`, `ua_BCE = 0.271900`, `rw_CE = 0.536334`, `ua_AUC = 0.84444`.
   - **vs Frozen Pretrained 6L `sm130io` (`0.280566`)**: `rw_BCE = +0.2992% CI [+0.2659, +0.3362]`, `ua_BCE = +0.2257%`, `rw_CE = +0.3809%`, `AUC = -0.00116`, `wins = 88/732 (12.0%)` (`gap_1_15: +0.116%`, `gap_4096p: +0.500%`).
   - **vs Matched 5,000u Unfrozen 6L `arm0_ctl` (`0.280495`)**: `rw_BCE = +0.3247% CI [+0.2891, +0.3674]`, `ua_BCE = +0.2726%`, `wins = 64/732 (8.7%)`.
-  - **Diagnostic Note**: Smooth fade-out + 5,000u cuts abrupt 2,000u warm-start surgery loss by `~25%` (`+0.395% → +0.299%`), yet remains `4.1×` wider than the true from-scratch 5L-vs-6L gap (`+0.0723%` in `EXP-013A`), confirming strong feature co-adaptation of pretrained 6L `sm130io` to `deck:1`. Arm 13B-b (`d1_cdn_shared24_fade`, `183,756` params) is currently training.
+  - **Diagnostic Note**: Smooth fade-out + 5,000u cuts abrupt 2,000u warm-start surgery loss by `~25%` (`+0.395% → +0.299%`), yet remains `4.1×` wider than the true from-scratch 5L-vs-6L gap (`+0.0723%` in `EXP-013A`), confirming strong feature co-adaptation of pretrained 6L `sm130io` to `deck:1`.
+- **Arm 13B-b — `d1_cdn_shared24_fade` (Pure 5-Layer `165,332 + 18,424 = 183,756` params < 6L, ZERO `deck:1` in final model, `3,857.0 s` @ `70.4k rev/s`, final gates `a_card=0.0392`, `a_deck=0.0123`, `a_note=0.0200`)**:
+  - Artifact: `artifacts/cross-card-wb/exp013b-fade5k/summary_d1_cdn_shared24_fade_eval_732_s2025.json`.
+  - **100% Unbroken `eval_732` (`42,731,403` labels)**: `main_k3 = 0.281064`, **`k4 = 0.281064`** (6-decimal exact convergence!), `ua_BCE = 0.271594`, `rw_CE = 0.535684`, `ua_AUC = 0.84500`.
+  - **vs Matched Converged 5-Layer Control `d1_ctl_fade` (`0.281406`)**:
+    - **ALL `eval_732` (`42.73M` labels)**: **`rw_BCE = -0.1213% CI [-0.1376, -0.1056]`**, **`ua_BCE = -0.1124%`**, **`rw_CE = -0.1211%`**, **`ua_AUC = +0.00056`**, **`wins = 629/732 (85.9%)`**! Monotonic across ALL 5 gap bins (`gap_1_15: -0.0376%`, `gap_16_63: -0.0644%`, `gap_64_511: -0.1100%`, `gap_512_4095: -0.1472%`, **`gap_4096p: -0.1989%`**)!
+    - **Untouched `fresh_268`**: **`rw_BCE = -0.1146% CI [-0.1508, -0.0856]`**, **`ua_BCE = -0.1180%`**, `AUC = +0.00067`, **`wins = 232/268 (86.6%)`**, `gap_4096p = -0.1985%`!
+  - **vs Multi-Epoch Pretrained 6L `sm130io` (`0.280566`) / 5k-Unfrozen 6L `arm0_ctl` (`0.280495`)**:
+    - `eval_732` vs frozen `sm130io`: **`+0.1776% CI [+0.1465, +0.2122]`** (`ua_BCE = +0.1130%`, `AUC = -0.00060`, `wins = 217/732 = 29.6%`); on untouched `fresh_268`: **`+0.1288% CI [+0.0872, +0.1768]`** (`ua_BCE = +0.0849%`, `AUC = -0.00027`).
+    - `eval_732` vs unfrozen `arm0_ctl`: `+0.2031% CI [+0.1695, +0.2437]` (`fresh_268`: `+0.1511%`).
+  - **Honest Deployment Guidance from `EXP-013B`**:
+    1. Right at the converged `0.281` floor, `18.4k`-param 3-stream `card+deck+note` Self-Replace STILL delivers a massive **`-0.1213%` (`85.9%` wins, `gap_4096p = -0.1989%`)** over matched 5L `d1_ctl_fade` — cutting the fade-out gap vs multi-epoch pretrained 6L nearly in half (`+0.299% → +0.178%`, `ua_BCE +0.226% → +0.113%`).
+    2. However, warm-start surgical removal of `deck:1` from an already multi-epoch pretrained 6L `sm130io` checkpoint STILL pays a `+0.178%` co-adaptation tax (not zero!). Therefore: **for retrofitting an existing 6L checkpoint**, keep 6L + Self-Replace (`EXP-010`: `-0.1132%` exact Rust `w8+s8`); **for fresh from-scratch pretraining**, drop `deck:1` cleanly and use 5-layer `d1_cdn_shared24` (`EXP-013A/C`: `-0.2393%` exact Rust `w8+s8` vs matched 6L!). Next: **`EXP-013D` — Independent 2nd-seed (`seed=2026`) 5,000-step from-scratch replication (`6L d2_ctl` vs `5L d1_cdn_shared24`) on `gate_train` → `eval_732`!**
+
 
 
 
