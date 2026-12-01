@@ -739,6 +739,19 @@
     - **`w8+s8` vs `5L d1_ctl`**: **`rw_BCE = -0.2498% CI [-0.3100, -0.1958]`**, `ua = -0.2445%`, `wins = 211/268 (78.7%)`!
 - **STRICT PARETO DOMINANCE VERDICT**: Under exact shipped Anki Rust `w8-pc + s8 + fp16-shift + pure FP32`, 5-layer `d1_cdn_shared24` (`183,756` params, NO `deck:1`) simultaneously beats 6-layer `d2_ctl` (`185,057` params) on **LogLoss (`-0.2393%`, `67.5%` wins)**, **parameters (`-1,301` total, `-1,218` int8 weights)**, **persisted state (`-1` deck layer, `+0 B` card/note)**, AND **real single-thread CPU latency (`-15.2%` Query, `-0.4%` 1Q+1U, `-9.1%` 4Q+1U)**! Next: `EXP-013B` (converged `~0.280` regime via Progressive `deck:1` Residual Fade-Out `α: 1.0 → 0.0` from `sm130io`) and `EXP-013D` (independent `seed=2026` scratch replication).
 
+---
+
+## EXP-013B: Converged `~0.280` Regime — Progressive `deck:1` Residual Fade-Out (`α: 1.0 → 0.0`) from Pretrained 6L `sm130io` (`gate_train` 5,000u → `eval_732`, 2026-12-01)
+
+- **Protocol**: `scripts/exp011_five_layer_lab.py --init-mode fade --fade-users 2000` (commit `26d36938`, `git_dirty=false`, verified `0.000e+00` parity at both `α=1.0` vs 6L `sm130io` and `α=0.0` vs 5L `d1_ctl`). Starts from converged 6L `sm130io` (`0.280566` on `eval_732`), smoothly cosine-fades frozen `deck:1` residual `x_out = x_4 + α(t) * (blk_d1(x_4) - x_4)` from `α = 1.0 → 0.0` over the first `2,000` users (`lr_head=4e-4, lr_new=1.5e-3, lr_trunk=2e-4`), then trains strictly pure 5-layer (`α == 0.0`, `deck:1` never called & excluded from saved checkpoint) for `3,000` users with cosine LR decay → `0` (`5,000` updates, `271,351,222` raw rev, `seed=2025`).
+- **Arm 13B-a — `d1_ctl_fade` (Pure 5-Layer `165,332` params, NO Writeback, `1,715.6 s` @ `158.2k rev/s`, `eval_seconds = 385.3 s`)**:
+  - Artifact: `artifacts/cross-card-wb/exp013b-fade5k/summary_d1_ctl_fade_eval_732_s2025.json`.
+  - **100% Unbroken `eval_732` (`42,731,403` labels)**: `rw_BCE = 0.281406`, `ua_BCE = 0.271900`, `rw_CE = 0.536334`, `ua_AUC = 0.84444`.
+  - **vs Frozen Pretrained 6L `sm130io` (`0.280566`)**: `rw_BCE = +0.2992% CI [+0.2659, +0.3362]`, `ua_BCE = +0.2257%`, `rw_CE = +0.3809%`, `AUC = -0.00116`, `wins = 88/732 (12.0%)` (`gap_1_15: +0.116%`, `gap_4096p: +0.500%`).
+  - **vs Matched 5,000u Unfrozen 6L `arm0_ctl` (`0.280495`)**: `rw_BCE = +0.3247% CI [+0.2891, +0.3674]`, `ua_BCE = +0.2726%`, `wins = 64/732 (8.7%)`.
+  - **Diagnostic Note**: Smooth fade-out + 5,000u cuts abrupt 2,000u warm-start surgery loss by `~25%` (`+0.395% → +0.299%`), yet remains `4.1×` wider than the true from-scratch 5L-vs-6L gap (`+0.0723%` in `EXP-013A`), confirming strong feature co-adaptation of pretrained 6L `sm130io` to `deck:1`. Arm 13B-b (`d1_cdn_shared24_fade`, `183,756` params) is currently training.
+
+
 
 
 
