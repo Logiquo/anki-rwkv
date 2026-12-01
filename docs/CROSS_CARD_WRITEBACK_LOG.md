@@ -761,7 +761,30 @@
     - `eval_732` vs unfrozen `arm0_ctl`: `+0.2031% CI [+0.1695, +0.2437]` (`fresh_268`: `+0.1511%`).
   - **Honest Deployment Guidance from `EXP-013B`**:
     1. Right at the converged `0.281` floor, `18.4k`-param 3-stream `card+deck+note` Self-Replace STILL delivers a massive **`-0.1213%` (`85.9%` wins, `gap_4096p = -0.1989%`)** over matched 5L `d1_ctl_fade` — cutting the fade-out gap vs multi-epoch pretrained 6L nearly in half (`+0.299% → +0.178%`, `ua_BCE +0.226% → +0.113%`).
-    2. However, warm-start surgical removal of `deck:1` from an already multi-epoch pretrained 6L `sm130io` checkpoint STILL pays a `+0.178%` co-adaptation tax (not zero!). Therefore: **for retrofitting an existing 6L checkpoint**, keep 6L + Self-Replace (`EXP-010`: `-0.1132%` exact Rust `w8+s8`); **for fresh from-scratch pretraining**, drop `deck:1` cleanly and use 5-layer `d1_cdn_shared24` (`EXP-013A/C`: `-0.2393%` exact Rust `w8+s8` vs matched 6L!). Next: **`EXP-013D` — Independent 2nd-seed (`seed=2026`) 5,000-step from-scratch replication (`6L d2_ctl` vs `5L d1_cdn_shared24`) on `gate_train` → `eval_732`!**
+    2. However, warm-start surgical removal of `deck:1` from an already multi-epoch pretrained 6L `sm130io` checkpoint STILL pays a `+0.178%` co-adaptation tax (not zero!). Therefore: **for retrofitting an existing 6L checkpoint**, keep 6L + Self-Replace (`EXP-010`: `-0.1132%` exact Rust `w8+s8`); **for fresh from-scratch pretraining**, drop `deck:1` cleanly and use 5-layer `d1_cdn_shared24` (`EXP-013A/C`: `-0.2393%` exact Rust `w8+s8` vs matched 6L!).
+
+---
+
+## EXP-013D: Independent 2nd Random Seed (`seed=2026`) 5,000-Step From-Scratch Replication (`gate_train` 5,000u → `eval_732`, 2026-12-01)
+
+- **Protocol**: Exact `EXP-013A` from-scratch protocol with fresh random initialization AND fresh 5,000-user training shuffle (`seed=2026`, `git_commit=8d394a60`, `git_dirty=false`, `271,351,222` raw reviews, `5,000` `Muon 2.5e-3 + AdamW 7e-4` WSD updates, `accum_users=1`), scored on 100% unbroken `eval_732` (`42,731,403` labels).
+- **Arm 13D-a — `d2_ctl` (`seed=2026`, 6-Layer `185,057` params, `1,834.7 s` @ `147.9k rev/s`, `eval_seconds = 387.9 s`)**:
+  - Artifact: `artifacts/cross-card-wb/exp013-scratch5k/summary_d2_ctl_scratch_eval_732_s2026.json`.
+  - `eval_732`: `rw_BCE = 0.286457`, `ua_BCE = 0.276260`, `rw_CE = 0.547621`, `ua_AUC = 0.83767`.
+- **Arm 13D-b — `d1_cdn_shared24` (`seed=2026`, Strictly 5-Layer `183,756` params < 6L, NO `deck:1`, `3,925.1 s` @ `69.1k rev/s`, final gates `a_card=0.0660`, `a_deck=0.0278`, `a_note=0.0258`) — CLEAN 2ND-SEED REPLICATION!**:
+  - Artifact: `artifacts/cross-card-wb/exp013-scratch5k/summary_d1_cdn_shared24_scratch_eval_732_s2026.json`.
+  - **100% Unbroken `eval_732` (`42,731,403` labels)**:
+    - `main_k3`: `rw_BCE = 0.286006`, `ua_BCE = 0.275865`, `rw_CE = 0.546824`, `ua_AUC = 0.83831` (`-0.1573% CI [-0.2509, -0.0805]`, `wins = 496/732 = 67.8%`).
+    - **`k4` (primary)**: `rw_BCE = 0.286017`, `ua_BCE = 0.275880`, `rw_CE = 0.546842`, `ua_AUC = 0.83829`.
+    - **vs Matched `seed=2026` 6-Layer `d2_ctl` (`0.286457`)**:
+      - **ALL `eval_732` (`42.73M` labels)**: **`rw_BCE = -0.1535% CI [-0.2465, -0.0770]`**, **`ua_BCE = -0.1375% CI [-0.1653, -0.1104]`**, **`rw_CE = -0.1422%`**, **`ua_AUC = +0.00062`**, **`wins = 492/732 (67.2%)`**, ALL 5 gap bins win (`-0.0454%, -0.0162%, -0.1343%, -0.2175%, -0.2611%`)!
+      - **`eval_464`**: **`rw_BCE = -0.1606% CI [-0.3138, -0.0475]`**, `ua_BCE = -0.1416%`, `wins = 311/464 (67.0%)`, `gap_4096p = -0.2707%`.
+      - **Untouched `fresh_268`**: **`rw_BCE = -0.1408% CI [-0.1905, -0.0884]`**, **`ua_BCE = -0.1303% CI [-0.1727, -0.0923]`**, `rw_CE = -0.1365%`, `ua_AUC = +0.00073`, **`wins = 181/268 (67.5%)`**, `gap_4096p = -0.2428%`!
+- **2-Seed Summary (`seed=2025` + `seed=2026`, 5,000-step Scratch `5L d1_cdn_shared24` `183.8k` vs `6L d2_ctl` `185.1k` on `eval_732` `42.73M` labels)**:
+  - `seed=2025`: `rw_BCE = -0.2386%` (`-0.2393%` exact Rust `w8+s8`), `ua_BCE = -0.1500%`, `rw_CE = -0.1457%`, `AUC = +0.00071`, `wins = 67.6%`, `gap_4096p = -0.2763%`.
+  - `seed=2026`: `rw_BCE = -0.1535%`, `ua_BCE = -0.1375%`, `rw_CE = -0.1422%`, `AUC = +0.00062`, `wins = 67.2%`, `gap_4096p = -0.2611%`.
+  - **2-Seed Mean**: **`rw_BCE = -0.1961%`**, **`ua_BCE = -0.1438%`**, **`rw_CE = -0.1440%`**, **`ua_AUC = +0.00067`**, **`wins = 67.4%`**, **`gap_4096p = -0.2687%`** — 2/2 independent seeds decisively beat 6-layer on EVERY metric while using `-1,301` fewer params, `-1` fewer persisted deck layer, `+0 B/card+note`, and `-15.2%` faster CPU Query rows (`-9.1%` faster Anki `4Q+1U` reviews)!
+
 
 
 
