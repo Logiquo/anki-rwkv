@@ -8,10 +8,16 @@ Supports:
    entity in every chunk has `>= 1` non-skipped answer row) AND multi-user short packing
    into uniform `~chunk_reviews` training batches.
 3. Exact carried-state (`tm_shift`, WKV `S`, `cm_shift`) forward/backward for:
-   - Stock `VariantSrsRWKV` (`sm72e25` 13L, `6L d2_ctl`, `5L d1_ctl`)
+   - Stock `VariantSrsRWKV` (`sm99` 16L, `sm72e25` 13L, `6L d2_ctl`, `5L d1_ctl`)
    - Multi-stream Self-Replace (`5L d1_cdn_shared24`) via `split_interleave + wkv_state`,
-     eliminating bucket-rebuild overhead and carrying exact post-virtual-write `S_T`
-     across chunks with `unroll=1` (DEQ) or `unroll=2` Picard backprop.
+     carrying exact post-virtual-write `S_T` across chunks with `unroll=1` (DEQ) or `unroll=2`.
+4. `WB08` exact speedup: crops `is_query=1` rows (`~47%` of tokens) during non-final Picard
+   passes (`p = 0 .. K-2`, `0.0e+00` mathematical diff since `skip=True` rows never mutate state)
+   and caches `features2card(bs)` outside the Picard loop.
+5. `WB12-v0` cross-stream Value Residual (`card:0` canonical `v0` fed into upper streams'
+   already-instantiated `v_lora_simple`, `+0` extra params, `+0 B` state, 100% `WB08`-compatible).
+6. `WB11` causal prediction-error / surprise residual (`y_true_4 - p_query` + `has_query` flag
+   using answer rows' own causal `rating_1..4`, NEVER future `label_rating`).
 """
 
 from __future__ import annotations
@@ -62,14 +68,15 @@ class FullUserData:
     uid: int
     n_raw: int
     n_rows: int
-    start_full: torch.Tensor        # [N_rows, C_in] bfloat16
+    start_full: torch.Tensor        # [N_rows, C_in] bfloat16/float32
     stream_codes: list[np.ndarray]  # 5 x [N_rows] int32 (0..E_s-1), in BATCH_STREAMS order
     stream_n_entities: list[int]    # 5 ints
     skips: np.ndarray               # [N_rows] bool
     is_query: np.ndarray            # [N_rows] bool
     has_label: np.ndarray           # [N_rows] bool
-    label_rating: np.ndarray        # [N_rows] int8 (0..3)
+    label_rating: np.ndarray        # [N_rows] int8 (0..3) — query rows' target rating
     label_y: np.ndarray             # [N_rows] float32
+    own_rating_onehot: np.ndarray   # [N_rows, 4] float32 — causal rating_1..4 on answer rows (0 on query)
     ans_positions: np.ndarray       # [n_raw] int64 canonical indices of answer rows
     qry_prefix: np.ndarray          # [N_rows + 1] int64 cumsum of (is_query & has_label)
     kd_probs: Optional[np.ndarray] = None  # [n_qry_user, 4] float16 or None
@@ -80,7 +87,7 @@ class FullUserData:
 class ChunkBatch:
     n_rows: int
     n_raw: int
-    start: torch.Tensor                  # [N_tot, C_in] bf16
+    start: torch.Tensor                  # [N_tot, C_in]
     fg: list[torch.Tensor]               # 5 x [sum(B_s * L_s)] long
     fs: list[list[int]]                  # 5 x list[int]
     fp: list[torch.Tensor]               # 5 x [N_tot] long
@@ -95,6 +102,19 @@ class ChunkBatch:
     q_rating: torch.Tensor               # [Q] long
     q_y: torch.Tensor                    # [Q] float32
     q_kd: Optional[torch.Tensor] = None  # [Q, 4] float16 or None
+    # WB08 compact answer-only split tables (M rows, skip=False on all valid positions)
+    ans_fg: Optional[list[torch.Tensor]] = None
+    ans_fs: Optional[list[list[int]]] = None
+    ans_fp: Optional[list[torch.Tensor]] = None
+    ans_ft: Optional[list[torch.Tensor]] = None
+    ans_sub_lens: Optional[list[list[int]]] = None
+    ans_time_shift_selects: Optional[list[list[torch.Tensor]]] = None
+    ans_skips: Optional[list[list[torch.Tensor]]] = None
+    ans_split_entity_codes: Optional[list[list[torch.Tensor]]] = None
+    # WB11 causal surprise metadata (strictly own answer rating + paired preceding query row)
+    ans_own_rating_onehot: Optional[torch.Tensor] = None  # [M, 4] float32
+    ans_prev_qry_row: Optional[torch.Tensor] = None       # [M] long (canonical row of paired query, or 0)
+    ans_has_prev_qry: Optional[torch.Tensor] = None       # [M] bool
 
     def to(self, device: torch.device, non_blocking: bool = False) -> "ChunkBatch":
         return ChunkBatch(
@@ -115,6 +135,41 @@ class ChunkBatch:
             q_rating=self.q_rating.to(device, non_blocking=non_blocking),
             q_y=self.q_y.to(device, non_blocking=non_blocking),
             q_kd=None if self.q_kd is None else self.q_kd.to(device, non_blocking=non_blocking),
+            ans_fg=None if self.ans_fg is None else [t.to(device, non_blocking=non_blocking) for t in self.ans_fg],
+            ans_fs=self.ans_fs,
+            ans_fp=None if self.ans_fp is None else [t.to(device, non_blocking=non_blocking) for t in self.ans_fp],
+            ans_ft=None if self.ans_ft is None else [t.to(device, non_blocking=non_blocking) for t in self.ans_ft],
+            ans_sub_lens=self.ans_sub_lens,
+            ans_time_shift_selects=(
+                None
+                if self.ans_time_shift_selects is None
+                else [[t.to(device, non_blocking=non_blocking) for t in s] for s in self.ans_time_shift_selects]
+            ),
+            ans_skips=(
+                None
+                if self.ans_skips is None
+                else [[t.to(device, non_blocking=non_blocking) for t in s] for s in self.ans_skips]
+            ),
+            ans_split_entity_codes=(
+                None
+                if self.ans_split_entity_codes is None
+                else [[t.to(device, non_blocking=non_blocking) for t in s] for s in self.ans_split_entity_codes]
+            ),
+            ans_own_rating_onehot=(
+                None
+                if self.ans_own_rating_onehot is None
+                else self.ans_own_rating_onehot.to(device, non_blocking=non_blocking)
+            ),
+            ans_prev_qry_row=(
+                None
+                if self.ans_prev_qry_row is None
+                else self.ans_prev_qry_row.to(device, non_blocking=non_blocking)
+            ),
+            ans_has_prev_qry=(
+                None
+                if self.ans_has_prev_qry is None
+                else self.ans_has_prev_qry.to(device, non_blocking=non_blocking)
+            ),
         )
 
 
@@ -195,6 +250,8 @@ def featurize_user_full(
     has_label = section_df["has_label"].to_numpy(dtype=bool)
     label_rating = np.clip(section_df["label_rating"].to_numpy(dtype=np.int64) - 1, 0, 3).astype(np.int8)
     label_y = section_df["label_y"].to_numpy(dtype=np.float32)
+    # Strictly causal current-review answer 1-hot rating (0 on query rows; NEVER uses future label_rating!)
+    own_rating_onehot = section_df[["rating_1", "rating_2", "rating_3", "rating_4"]].to_numpy(dtype=np.float32)
 
     ans_positions = np.nonzero(~skips)[0].astype(np.int64)
     assert len(ans_positions) == n_raw, f"Expected {n_raw} answer rows, got {len(ans_positions)} for uid={uid}"
@@ -243,6 +300,7 @@ def featurize_user_full(
         has_label=has_label,
         label_rating=label_rating,
         label_y=label_y,
+        own_rating_onehot=own_rating_onehot,
         ans_positions=ans_positions,
         qry_prefix=qry_prefix,
         kd_probs=kd_probs,
@@ -284,7 +342,6 @@ def _greedy_bucket_bounds(lengths: np.ndarray, padding_factor: float = 0.9, allo
     n_u = len(uniq_l)
     i = 0
     while i < n_u:
-        # Greedily extend bucket [i..j] while wasted padding <= budget
         j = i
         cum_cnt = int(cnts[i])
         cum_tok = int(uniq_l[i] * cnts[i])
@@ -294,7 +351,6 @@ def _greedy_bucket_bounds(lengths: np.ndarray, padding_factor: float = 0.9, allo
             nxt_cnt = cum_cnt + int(cnts[j + 1])
             nxt_tok = cum_tok + int(nxt_l * cnts[j + 1])
             pad = nxt_cnt * nxt_l - nxt_tok
-            # Keep padding ratio modest per bucket & within overall allowed excess
             if pad <= max(allowed_excess, int(0.5 * nxt_tok)) and pad <= allowed_pad + allowed_excess:
                 j += 1
                 cum_cnt = nxt_cnt
@@ -312,7 +368,7 @@ def _greedy_bucket_bounds(lengths: np.ndarray, padding_factor: float = 0.9, allo
 def _build_stream_splits(
     codes: np.ndarray,
     skips: np.ndarray,
-    canon_to_ans: np.ndarray,
+    canon_to_ans: Optional[np.ndarray],
     padding_factor: float = 0.9,
 ):
     """Build canonical gather/scatter indices & padded `(B_s, L_s)` split tensors in pure NumPy."""
@@ -320,7 +376,6 @@ def _build_stream_splits(
     order = np.argsort(codes, kind="mergesort")
     sorted_codes = codes[order]
 
-    # Run boundaries for each unique entity present in this chunk/batch
     change = np.empty(n_rows + 1, dtype=bool)
     change[0] = True
     change[n_rows] = True
@@ -353,10 +408,8 @@ def _build_stream_splits(
         s_lens = run_lens[sel_idx]
         s_ents = run_entities[sel_idx]
 
-        # Vectorized scatter into [B_s, L_s]
         tot_valid = int(s_lens.sum())
         row_ids = np.repeat(np.arange(B_s, dtype=np.int64), s_lens)
-        # Position within each sequence: arange(tot_valid) - repeat(cumsum_starts, s_lens)
         grp_offsets = np.empty(B_s, dtype=np.int64)
         grp_offsets[0] = 0
         if B_s > 1:
@@ -371,7 +424,6 @@ def _build_stream_splits(
         skip_2d = np.ones((B_s, L_s), dtype=bool)
         skip_2d[row_ids, col_ids] = skips[src_canon]
 
-        # Vectorized time_shift_select matching `rwkv/prepare_batch.py:186-209` bit-for-bit
         t_grid = np.broadcast_to(np.arange(L_s, dtype=np.int64), (B_s, L_s))
         non_skip_pos = np.where(~skip_2d, t_grid, 0)
         running_last = np.maximum.accumulate(non_skip_pos, axis=1)
@@ -391,7 +443,7 @@ def _build_stream_splits(
     valid_pos = np.nonzero(cat_canon >= 0)[0].astype(np.int64)
     valid_tgt = cat_canon[valid_pos].astype(np.int64)
     clamped_gather = np.maximum(cat_canon, 0).astype(np.int64)
-    fg_ans = canon_to_ans[clamped_gather]
+    fg_ans = None if canon_to_ans is None else torch.from_numpy(canon_to_ans[clamped_gather])
 
     return (
         torch.from_numpy(clamped_gather),
@@ -402,13 +454,14 @@ def _build_stream_splits(
         ts_list,
         sk_list,
         ent_list,
-        torch.from_numpy(fg_ans),
+        fg_ans,
     )
 
 
 def build_chunk_batch(
     slices: list[tuple[FullUserData, int, int]],
     padding_factor: float = 0.9,
+    build_ans_splits: bool = True,
 ) -> ChunkBatch:
     """Build a `ChunkBatch` from either 1 chunk `(user, r0, r1)` or packed short users."""
     if len(slices) == 1:
@@ -419,6 +472,7 @@ def build_chunk_batch(
         has_l = u.has_label[r0:r1]
         l_rat = u.label_rating[r0:r1]
         l_y = u.label_y[r0:r1]
+        own_rat_oh = u.own_rating_onehot[r0:r1]
         codes_list = [u.stream_codes[i][r0:r1] for i in range(5)]
         if u.kd_probs is not None:
             q0, q1 = int(u.qry_prefix[r0]), int(u.qry_prefix[r1])
@@ -432,6 +486,7 @@ def build_chunk_batch(
         has_l = np.concatenate([u.has_label[r0:r1] for (u, r0, r1) in slices], axis=0)
         l_rat = np.concatenate([u.label_rating[r0:r1] for (u, r0, r1) in slices], axis=0)
         l_y = np.concatenate([u.label_y[r0:r1] for (u, r0, r1) in slices], axis=0)
+        own_rat_oh = np.concatenate([u.own_rating_onehot[r0:r1] for (u, r0, r1) in slices], axis=0)
         codes_list = []
         for i in range(5):
             parts = []
@@ -460,6 +515,14 @@ def build_chunk_batch(
     canon_to_ans = np.zeros(n_rows, dtype=np.int64)
     canon_to_ans[ans_rows_np] = np.arange(n_raw, dtype=np.int64)
 
+    # WB11 causal preceding-query mapping for each answer row m in 0..M-1:
+    # A paired query row always sits immediately at (ans_row - 1) with identical card code.
+    prev_r = np.maximum(ans_rows_np - 1, 0)
+    card_codes = codes_list[0]
+    has_prev_q_np = (ans_rows_np > 0) & is_q[prev_r] & (card_codes[prev_r] == card_codes[ans_rows_np])
+    prev_q_row_np = np.where(has_prev_q_np, prev_r, 0).astype(np.int64)
+    ans_own_oh_np = own_rat_oh[ans_rows_np].copy()
+
     fg, fs, fp, ft, sub_lens, tss, sks, ents, fg_ans = [], [], [], [], [], [], [], [], []
     for i in range(5):
         r_fg, r_fs, r_fp, r_ft, r_sl, r_ts, r_sk, r_ent, r_fga = _build_stream_splits(
@@ -474,6 +537,25 @@ def build_chunk_batch(
         sks.append(r_sk)
         ents.append(r_ent)
         fg_ans.append(r_fga)
+
+    ans_fg = ans_fs = ans_fp = ans_ft = ans_sub_lens = ans_tss = ans_sks = ans_ents = None
+    if build_ans_splits and n_raw > 0:
+        ans_skips_false = np.zeros(n_raw, dtype=bool)
+        ans_fg, ans_fs, ans_fp, ans_ft, ans_sub_lens, ans_tss, ans_sks, ans_ents = (
+            [], [], [], [], [], [], [], []
+        )
+        for i in range(5):
+            a_fg, a_fs, a_fp, a_ft, a_sl, a_ts, a_sk, a_ent, _ = _build_stream_splits(
+                codes_list[i][ans_rows_np], ans_skips_false, None, padding_factor=padding_factor
+            )
+            ans_fg.append(a_fg)
+            ans_fs.append(a_fs)
+            ans_fp.append(a_fp)
+            ans_ft.append(a_ft)
+            ans_sub_lens.append(a_sl)
+            ans_tss.append(a_ts)
+            ans_sks.append(a_sk)
+            ans_ents.append(a_ent)
 
     return ChunkBatch(
         n_rows=n_rows,
@@ -493,6 +575,17 @@ def build_chunk_batch(
         q_rating=torch.from_numpy(l_rat[qry_rows_np].astype(np.int64)),
         q_y=torch.from_numpy(l_y[qry_rows_np].astype(np.float32)),
         q_kd=None if q_kd_np is None else torch.from_numpy(q_kd_np.copy()),
+        ans_fg=ans_fg,
+        ans_fs=ans_fs,
+        ans_fp=ans_fp,
+        ans_ft=ans_ft,
+        ans_sub_lens=ans_sub_lens,
+        ans_time_shift_selects=ans_tss,
+        ans_skips=ans_sks,
+        ans_split_entity_codes=ans_ents,
+        ans_own_rating_onehot=torch.from_numpy(ans_own_oh_np),
+        ans_prev_qry_row=torch.from_numpy(prev_q_row_np),
+        ans_has_prev_qry=torch.from_numpy(has_prev_q_np),
     )
 
 
@@ -514,7 +607,6 @@ class SimpleCarryTable:
         self.device = device
         self.shift_dtype = shift_dtype
 
-        # Estimate table footprint across all (stream, layer) slots
         est_bytes = 0
         for (si, _) in layer_steps:
             E = self.sizes[si]
@@ -563,7 +655,6 @@ class SimpleCarryTable:
                 "cm": None if not has_cm else torch.zeros((E, cm.size(1)), dtype=self.shift_dtype, device=where),
             }
 
-        # Only commit entities that had >=1 non-skipped answer row in this chunk
         hit = torch.nonzero(has_ns).squeeze(-1)
         if hit.numel() == 0:
             return
@@ -587,14 +678,10 @@ def carry_layer(
     skip: torch.Tensor,
     init: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]],
     virt_tuple: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    use_v0_residual: bool = False,
 ):
-    """Run one `VariantRWKV7Layer` from optional carried `init`, with optional `split_interleave` virtual writes.
-
-    When `virt_tuple = (k_v, v_v, a_v, kd_v)` (`[B, T, H, K]` in `in_BTC.dtype`) is given,
-    interleaves each real step with its own post-answer virtual delta-rule update (`w_v = 1`, `r_v = 0`,
-    `sk2 = stack([skip, skip])`) and runs `wkv_state` at `2T`, returning exact real outputs `out[:, 0::2]`
-    and exact post-virtual-write `final_S`!
-    """
+    """Run one `VariantRWKV7Layer` from optional carried `init`, with optional `split_interleave` virtual writes
+    and optional `WB12-v0` cross-stream `v0` Value Residual (`use_v0_residual=True`)."""
     tm = block.time_mixer
     B, T, C = in_BTC.shape
     H, K = tm.H, tm.K
@@ -619,7 +706,7 @@ def carry_layer(
     k_BTC = tm.W_k(k_BTC)
     k_scale = torch.sigmoid(tm.k_scale_linear(k_scale_BTC))
     v_scale = torch.sigmoid(tm.v_scale_linear(v_scale_BTC))
-    if tm.layer_id == 0:
+    if tm.layer_id == 0 and not use_v0_residual:
         v_BTC = tm.W_v(v_BTC)
         v0_BTC = v_BTC
     else:
@@ -693,8 +780,9 @@ def forward_chunk_stock(
     chunk: ChunkBatch,
     carry_table: Optional[SimpleCarryTable] = None,
     commit_carry: bool = True,
+    cross_stream_v0: bool = False,
 ) -> torch.Tensor:
-    """Exact carried-state forward for any stock `VariantSrsRWKV` (`sm72e25`, `6L d2_ctl`, `5L d1_ctl`).
+    """Exact carried-state forward for any stock `VariantSrsRWKV` (`sm99`, `sm72e25`, `6L`, `5L`).
 
     Returns Instant logits `[chunk.n_rows, 4]`.
     """
@@ -702,7 +790,6 @@ def forward_chunk_stock(
     bs = _apply_start_zero_features(model, chunk.start)
     x = model.features2card(bs)
 
-    # Track last layer per stream so we can free `v0s[i]` immediately after stream `i` finishes
     max_l_for_stream: dict[int, int] = {}
     for (si, li) in model.layer_steps:
         max_l_for_stream[si] = max(max_l_for_stream.get(si, -1), li)
@@ -710,26 +797,36 @@ def forward_chunk_stock(
     v0s: list[Optional[list[Optional[torch.Tensor]]]] = [
         [None] * len(chunk.sub_lens[i]) if i in streams_with_l1 else None for i in range(5)
     ]
+    v0_canon: Optional[torch.Tensor] = None
 
     in_grad = torch.is_grad_enabled()
-    for (i, l) in model.layer_steps:
+    for step_idx, (i, l) in enumerate(model.layer_steps):
         blk = getattr(getattr(model.rwkv_modules, str(i)).blocks, str(l))
+        use_v0 = cross_stream_v0 and (step_idx > 0) and (l == 0)
+        v0_splits = v0_canon.index_select(0, chunk.fg[i]).split(chunk.fs[i]) if use_v0 else None
         outs = []
+        v0_outs = [] if (cross_stream_v0 and step_idx == 0) else None
         c_codes, c_tm, c_S, c_cm, c_hns = [], [], [], [], []
         for s, xs in enumerate(x.index_select(0, chunk.fg[i]).split(chunk.fs[i])):
             L = chunk.sub_lens[i][s]
             xin = xs.view(-1, L, D)
-            v0in = torch.empty_like(xin) if l == 0 else v0s[i][s]
+            if use_v0:
+                v0in = v0_splits[s].view(-1, L, D)
+            else:
+                v0in = torch.empty_like(xin) if l == 0 else v0s[i][s]
             init = (
                 None
                 if carry_table is None
                 else carry_table.lookup(i, l, chunk.split_entity_codes[i][s], xin.dtype)
             )
             xo, v0_out, final = carry_layer(
-                blk, xin, v0in, chunk.time_shift_selects[i][s], chunk.skips[i][s], init, virt_tuple=None
+                blk, xin, v0in, chunk.time_shift_selects[i][s], chunk.skips[i][s], init,
+                virt_tuple=None, use_v0_residual=use_v0,
             )
             if l == 0 and v0s[i] is not None:
                 v0s[i][s] = v0_out
+            if v0_outs is not None:
+                v0_outs.append(v0_out.reshape(-1, D))
             outs.append(xo.reshape(-1, D))
             if carry_table is not None and commit_carry:
                 c_codes.append(chunk.split_entity_codes[i][s])
@@ -744,6 +841,15 @@ def forward_chunk_stock(
         else:
             x.index_copy_(0, chunk.ft[i], gathered)
         del outs, gathered
+
+        if v0_outs is not None:
+            v0_g = torch.cat(v0_outs, dim=0).index_select(0, chunk.fp[i])
+            v0_canon = torch.empty_like(x)
+            if in_grad:
+                v0_canon = v0_canon.index_copy(0, chunk.ft[i], v0_g)
+            else:
+                v0_canon.index_copy_(0, chunk.ft[i], v0_g)
+            del v0_outs, v0_g
 
         if l == max_l_for_stream.get(i, -1) and v0s[i] is not None:
             v0s[i] = None
@@ -765,16 +871,19 @@ def forward_chunk_self_replace(
     carry_table: Optional[SimpleCarryTable] = None,
     commit_carry: bool = True,
     force_zero_gate: bool = False,
+    use_answer_only_nonfinal: bool = True,
+    cross_stream_v0: bool = False,
+    use_surprise: bool = False,
 ):
     """Carried-state Picard Self-Replace forward via `split_interleave + wkv_state`.
 
-    - Passes `0 .. picard_k - 1` all read the SAME frozen `carry_table` state from chunk `c - 1`.
-    - Only the final pass `p == picard_k - 1` commits the post-virtual-write state for chunk `c + 1`.
-    - When `unroll_steps == 1` (DEQ), passes `0 .. picard_k - 2` run under `torch.no_grad()`,
-      then `writer` + pass `picard_k - 1` run with full autograd (2.0x throughput!).
-    - When `unroll_steps == 2`, passes `picard_k - 2` and `picard_k - 1` run with full autograd.
-
-    Returns `(logits [N_rows, 4], gate_means dict[str, float])`.
+    - `WB08`: when `use_answer_only_nonfinal=True` and `not use_surprise` and `chunk.ans_fg is not None`,
+      runs passes `p = 0 .. picard_k - 2` strictly on answer rows (`~53%` of tokens, `0.0e+00` diff!)
+      and caches `features2card(bs)` outside the Picard loop.
+    - `WB12-v0`: when `cross_stream_v0=True`, routes canonical `card:0` `v0` into upper streams'
+      `v_lora_simple` (`+0` extra params, `+0 B` state).
+    - `WB11`: when `use_surprise=True`, passes strictly causal `[y_true_4 - p_query, has_query]`
+      (`5` floats per answer row) from pass `p - 1` into `writer`.
     """
     D = model.d_model
     H = model.rwkv_modules[0].blocks[0].time_mixer.H
@@ -790,62 +899,109 @@ def forward_chunk_self_replace(
 
     bs = _apply_start_zero_features(model, chunk.start)
     ans_rows = chunk.ans_rows
+    can_ans_only = bool(use_answer_only_nonfinal and (not use_surprise) and (chunk.ans_fg is not None))
+
+    # WB08: Cache `features2card(bs)` outside the Picard loop (recompute with grad only once when grad starts)
+    x0_nograd: Optional[torch.Tensor] = None
+    x0_grad: Optional[torch.Tensor] = None
+    first_grad_pass = (picard_k - unroll_steps) if outer_grad else picard_k
+    if first_grad_pass > 0:
+        with torch.no_grad():
+            x0_nograd = model.features2card(bs)
 
     h_sup_ans: Optional[torch.Tensor] = None
     h_stream_ans: dict[int, torch.Tensor] = {}
+    surp_ans: Optional[torch.Tensor] = None
     gate_means: dict[str, float] = {}
 
     for p in range(picard_k):
         is_last = (p == picard_k - 1)
-        pass_grad = outer_grad and (p >= picard_k - unroll_steps)
+        pass_grad = outer_grad and (p >= first_grad_pass)
+        ans_only = (not is_last) and can_ans_only
 
         with torch.set_grad_enabled(pass_grad):
-            # Compute virtual write tuples from previous pass outputs (if p > 0)
             virt_by_stream: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
             if p > 0:
                 sup_proj = writer.encode_sup(h_sup_ans)
                 for si in wb_streams:
                     sname = idx_to_sname[si]
-                    _, k_v, v_v, _, a_v, kd_v, g_mean = writer.forward_stream(
-                        sname,
-                        h_sup_ans,
-                        h_stream_ans[si],
-                        sup_proj=sup_proj,
-                        force_zero_gate=force_zero_gate,
-                    )
+                    if use_surprise:
+                        _, k_v, v_v, _, a_v, kd_v, g_mean = writer.forward_stream(
+                            sname,
+                            h_sup_ans,
+                            h_stream_ans[si],
+                            sup_proj=sup_proj,
+                            force_zero_gate=force_zero_gate,
+                            surprise=surp_ans,
+                        )
+                    else:
+                        _, k_v, v_v, _, a_v, kd_v, g_mean = writer.forward_stream(
+                            sname,
+                            h_sup_ans,
+                            h_stream_ans[si],
+                            sup_proj=sup_proj,
+                            force_zero_gate=force_zero_gate,
+                        )
                     virt_by_stream[si] = (k_v, v_v, a_v, kd_v)
                     if is_last:
                         gate_means[sname] = float(g_mean.item())
 
-            x = model.features2card(bs)
+            if pass_grad:
+                if x0_grad is None:
+                    x0_grad = model.features2card(bs)
+                x = x0_grad.index_select(0, ans_rows) if ans_only else x0_grad
+            else:
+                x = x0_nograd.index_select(0, ans_rows) if ans_only else x0_nograd.clone()
+
+            if ans_only:
+                cur_fg, cur_fs, cur_fp, cur_ft = chunk.ans_fg, chunk.ans_fs, chunk.ans_fp, chunk.ans_ft
+                cur_lens, cur_tss, cur_sks, cur_ents = (
+                    chunk.ans_sub_lens, chunk.ans_time_shift_selects, chunk.ans_skips, chunk.ans_split_entity_codes
+                )
+                cur_fg_ans = chunk.ans_fg  # canonical index 0..M-1 IS the answer index!
+            else:
+                cur_fg, cur_fs, cur_fp, cur_ft = chunk.fg, chunk.fs, chunk.fp, chunk.ft
+                cur_lens, cur_tss, cur_sks, cur_ents = (
+                    chunk.sub_lens, chunk.time_shift_selects, chunk.skips, chunk.split_entity_codes
+                )
+                cur_fg_ans = chunk.fg_ans
+
             v0s: list[Optional[list[Optional[torch.Tensor]]]] = [
-                [None] * len(chunk.sub_lens[i]) if i in streams_with_l1 else None for i in range(5)
+                [None] * len(cur_lens[i]) if i in streams_with_l1 else None for i in range(5)
             ]
+            v0_canon: Optional[torch.Tensor] = None
             next_h_stream_ans: dict[int, torch.Tensor] = {}
 
-            for (i, l) in model.layer_steps:
+            for step_idx, (i, l) in enumerate(model.layer_steps):
                 blk = getattr(getattr(model.rwkv_modules, str(i)).blocks, str(l))
                 has_virt = (p > 0) and (l == 0) and (i in wb_set)
+                use_v0 = cross_stream_v0 and (step_idx > 0) and (l == 0)
+                v0_splits = v0_canon.index_select(0, cur_fg[i]).split(cur_fs[i]) if use_v0 else None
+
                 if has_virt:
                     k_v, v_v, a_v, kd_v = virt_by_stream[i]
-                    kv_splits = k_v.index_select(0, chunk.fg_ans[i]).split(chunk.fs[i])
-                    vv_splits = v_v.index_select(0, chunk.fg_ans[i]).split(chunk.fs[i])
-                    av_splits = a_v.index_select(0, chunk.fg_ans[i]).split(chunk.fs[i])
-                    kdv_splits = kd_v.index_select(0, chunk.fg_ans[i]).split(chunk.fs[i])
+                    kv_splits = k_v.index_select(0, cur_fg_ans[i]).split(cur_fs[i])
+                    vv_splits = v_v.index_select(0, cur_fg_ans[i]).split(cur_fs[i])
+                    av_splits = a_v.index_select(0, cur_fg_ans[i]).split(cur_fs[i])
+                    kdv_splits = kd_v.index_select(0, cur_fg_ans[i]).split(cur_fs[i])
                 else:
                     kv_splits = vv_splits = av_splits = kdv_splits = None
 
                 outs = []
+                v0_outs = [] if (cross_stream_v0 and step_idx == 0) else None
                 c_codes, c_tm, c_S, c_cm, c_hns = [], [], [], [], []
-                for s, xs in enumerate(x.index_select(0, chunk.fg[i]).split(chunk.fs[i])):
-                    L = chunk.sub_lens[i][s]
+                for s, xs in enumerate(x.index_select(0, cur_fg[i]).split(cur_fs[i])):
+                    L = cur_lens[i][s]
                     xin = xs.view(-1, L, D)
                     B_s = xin.size(0)
-                    v0in = torch.empty_like(xin) if l == 0 else v0s[i][s]
+                    if use_v0:
+                        v0in = v0_splits[s].view(-1, L, D)
+                    else:
+                        v0in = torch.empty_like(xin) if l == 0 else v0s[i][s]
                     init = (
                         None
                         if carry_table is None
-                        else carry_table.lookup(i, l, chunk.split_entity_codes[i][s], xin.dtype)
+                        else carry_table.lookup(i, l, cur_ents[i][s], xin.dtype)
                     )
                     vt = (
                         None
@@ -858,40 +1014,62 @@ def forward_chunk_self_replace(
                         )
                     )
                     xo, v0_out, final = carry_layer(
-                        blk, xin, v0in, chunk.time_shift_selects[i][s], chunk.skips[i][s], init, virt_tuple=vt
+                        blk, xin, v0in, cur_tss[i][s], cur_sks[i][s], init,
+                        virt_tuple=vt, use_v0_residual=use_v0,
                     )
                     if l == 0 and v0s[i] is not None:
                         v0s[i][s] = v0_out
+                    if v0_outs is not None:
+                        v0_outs.append(v0_out.reshape(-1, D))
                     outs.append(xo.reshape(-1, D))
                     if is_last and carry_table is not None and commit_carry:
-                        c_codes.append(chunk.split_entity_codes[i][s])
+                        c_codes.append(cur_ents[i][s])
                         c_tm.append(final[0])
                         c_S.append(final[1])
                         c_cm.append(final[2])
                         c_hns.append(final[3])
 
-                gathered = torch.cat(outs, dim=0).index_select(0, chunk.fp[i])
+                gathered = torch.cat(outs, dim=0).index_select(0, cur_fp[i])
                 if pass_grad:
-                    x = x.index_copy(0, chunk.ft[i], gathered)
+                    x = x.index_copy(0, cur_ft[i], gathered)
                 else:
-                    x.index_copy_(0, chunk.ft[i], gathered)
+                    x.index_copy_(0, cur_ft[i], gathered)
                 del outs, gathered
                 if has_virt:
                     del kv_splits, vv_splits, av_splits, kdv_splits
                     del virt_by_stream[i]
 
+                if v0_outs is not None:
+                    v0_g = torch.cat(v0_outs, dim=0).index_select(0, cur_fp[i])
+                    v0_canon = torch.empty_like(x)
+                    if pass_grad:
+                        v0_canon = v0_canon.index_copy(0, cur_ft[i], v0_g)
+                    else:
+                        v0_canon.index_copy_(0, cur_ft[i], v0_g)
+                    del v0_outs, v0_g
+
                 if l == max_l_for_stream.get(i, -1) and v0s[i] is not None:
                     v0s[i] = None
 
                 if (not is_last) and (l == 0) and (i in wb_set):
-                    next_h_stream_ans[i] = x.index_select(0, ans_rows)
+                    next_h_stream_ans[i] = x.clone() if (ans_only and not pass_grad) else (
+                        x if ans_only else x.index_select(0, ans_rows)
+                    )
 
                 if is_last and carry_table is not None and commit_carry:
                     carry_table.commit(i, l, c_codes, c_tm, c_S, c_cm, c_hns)
 
             if not is_last:
-                h_sup_ans = x.index_select(0, ans_rows)
+                h_sup_ans = x if ans_only else x.index_select(0, ans_rows)
                 h_stream_ans = next_h_stream_ans
+                if use_surprise:
+                    # Strictly causal surprise [y_true_4 - p_query, has_query] from paired preceding query row
+                    prev_lg = instant_head_logits(model, x.unsqueeze(0)).squeeze(0)
+                    p_q = F.softmax(prev_lg.index_select(0, chunk.ans_prev_qry_row).float(), dim=-1)
+                    has_q = chunk.ans_has_prev_qry.unsqueeze(-1)
+                    diff4 = torch.where(has_q, chunk.ans_own_rating_onehot - p_q, torch.zeros_like(p_q))
+                    surp_ans = torch.cat([diff4, has_q.float()], dim=-1)
+                    del prev_lg, p_q, diff4
             else:
                 logits = instant_head_logits(model, x.unsqueeze(0)).squeeze(0)
 

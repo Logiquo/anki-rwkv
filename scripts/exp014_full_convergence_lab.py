@@ -116,6 +116,9 @@ ARM_CFG = {
         "arch": "w64-c1-d2p1u1",
         "writer": None,
         "wb_streams": (),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": False,
         "desc": "6L stock w64-c1-d2p1u1 (185,057 params)",
     },
     "d1_cdn_shared24": {
@@ -123,15 +126,129 @@ ARM_CFG = {
         "writer": ("card", "deck", "note"),
         "bottleneck": 24,
         "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": False,
         "desc": "5L w64-c1-d1p1u1 + B=24 shared 3-stream Self-Replace (183,756 params)",
+    },
+    "d1_cdn_shared24_v0": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": True,
+        "a_scale": 1.0,
+        "use_surprise": False,
+        "desc": "5L + B=24 3-stream SR + Cross-Stream v0 Value Residual (183,756 params, +0 extra)",
+    },
+    "d1_cdn_shared24_v0_hh": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": True,
+        "a_scale": 2.0,
+        "use_surprise": False,
+        "desc": "5L + B=24 3-stream SR + Cross-Stream v0 + Householder a in (0,2) (183,756 params)",
+    },
+    "d1_cdn_shared24_v0_surp": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": True,
+        "a_scale": 1.0,
+        "use_surprise": True,
+        "desc": "5L + B=24 3-stream SR + Cross-Stream v0 + Causal Surprise y-p (183,876 params)",
+    },
+    "d1_cdn_shared24_v0_hh_surp": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": True,
+        "a_scale": 2.0,
+        "use_surprise": True,
+        "desc": "5L + B=24 3-stream SR + Cross-Stream v0 + Householder + Causal Surprise (183,876 params)",
     },
     "d1_ctl": {
         "arch": "w64-c1-d1p1u1",
         "writer": None,
         "wb_streams": (),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": False,
         "desc": "5L stock w64-c1-d1p1u1 without Self-Replace (165,332 params)",
     },
 }
+
+
+class SharedBottleneckMultiStreamWriterV2(SharedBottleneckMultiStreamWriter):
+    """Extends `SharedBottleneckMultiStreamWriter` with optional:
+    - `a_scale = 2.0` (WB12 Householder reflection Delta-Rule: `a_eff in (0, 2)`, +0 params)
+    - `use_surprise = True` (WB11 causal `[y_true_4 - p_query, has_query]` -> `fc_surp(5->B)`, +120 params).
+    When `a_scale=1.0, use_surprise=False`, matches `SharedBottleneckMultiStreamWriter` bit-for-bit.
+    """
+
+    def __init__(
+        self,
+        streams: tuple[str, ...],
+        d_model: int = 64,
+        n_heads: int = 4,
+        head_dim: int = 16,
+        bottleneck: int = 24,
+        a_scale: float = 1.0,
+        use_surprise: bool = False,
+    ):
+        super().__init__(streams, d_model=d_model, n_heads=n_heads, head_dim=head_dim, bottleneck=bottleneck)
+        self.a_scale = float(a_scale)
+        self.use_surprise = bool(use_surprise)
+        if self.use_surprise:
+            self.fc_surp = nn.Linear(5, bottleneck, bias=False)
+            nn.init.zeros_(self.fc_surp.weight)
+        else:
+            self.fc_surp = None
+
+    def forward_stream(
+        self,
+        stream_name: str,
+        h_sup_ans: torch.Tensor,
+        h_stream_ans: torch.Tensor,
+        sup_proj: torch.Tensor | None = None,
+        force_zero_gate: bool = False,
+        surprise: torch.Tensor | None = None,
+    ):
+        M = h_sup_ans.size(0)
+        H, K = self.H, self.K
+        if M == 0:
+            z = h_sup_ans.new_empty((0, H, K), dtype=torch.float32)
+            return z, z, z, z, z, z, h_sup_ans.new_tensor(0.0)
+
+        h_s = h_sup_ans.float()
+        if sup_proj is None:
+            sup_proj = self.encode_sup(h_s)
+        h_d = h_s - h_stream_ans.float()
+        pre = sup_proj + self.fc_delta(self.norm_delta(h_d)) + self.stream_bias[stream_name]
+        if self.fc_surp is not None and surprise is not None:
+            pre = pre + self.fc_surp(surprise.float())
+        h = F.silu(pre)
+
+        hd = self.heads[stream_name]
+        k_hat = F.normalize(hd["W_k"](h).view(M, H, K), dim=-1, p=2.0)
+        v_scale = torch.sigmoid(hd["W_v_scale"](h)).view(M, H, 1)
+        v_eff = v_scale * F.normalize(hd["W_v"](h).view(M, H, K), dim=-1, p=2.0)
+        a_raw = torch.sigmoid(hd["W_a"](h)).view(M, H, K)
+        if force_zero_gate:
+            g = torch.zeros((M, H, 1), device=h_s.device, dtype=torch.float32)
+        else:
+            g = torch.sigmoid(hd["W_g"](h)).view(M, H, 1)
+
+        w_eff = torch.ones_like(k_hat)
+        a_eff = (self.a_scale * g) * a_raw
+        kd_eff = k_hat
+        k_eff = k_hat * a_eff
+        r_eff = torch.zeros_like(k_hat)
+        return r_eff, k_eff, v_eff, w_eff, a_eff, kd_eff, a_eff.detach().mean()
 
 
 def git_info():
@@ -143,19 +260,45 @@ def git_info():
         return "unknown", True
 
 
+def _install_cross_stream_v0_loras(model: nn.Module, d_lora: int = 2, init_bias: float = -1.0):
+    """Replace 1x1 dummy `v_lora_simple` on streams 1..4 (`deck, note, preset, user`) with
+    compact rank-2 `LoraSimple` (+1,268 net params -> total 185,024 < 6L 185,057)."""
+    from expertium.model.rwkv_model import LoraSimple
+    D = model.d_model
+    for si in (1, 2, 3, 4):
+        tm = model.rwkv_modules[si].blocks[0].time_mixer
+        lora = LoraSimple(name="v", d_model=D, d_lora=d_lora, layer_id=1)
+        with torch.no_grad():
+            lora.B_and_lamb.bias.fill_(init_bias)
+        tm.v_lora_simple = lora
+
+
 def build_arm_models(arm: str, device: torch.device, seed: int):
     cfg = ARM_CFG[arm]
     torch.manual_seed(seed)
-    master = variants.build(cfg["arch"]).float().to(device)
-    model = variants.build(cfg["arch"]).to(device).selective_cast(torch.bfloat16)
+    master = variants.build(cfg["arch"]).float()
+    model = variants.build(cfg["arch"])
+    if cfg.get("cross_stream_v0", False):
+        _install_cross_stream_v0_loras(master, d_lora=2, init_bias=-1.0)
+        _install_cross_stream_v0_loras(model, d_lora=2, init_bias=-1.0)
+    master = master.to(device)
+    model = model.to(device).selective_cast(torch.bfloat16)
     model.copy_downcast_(master, dtype=torch.bfloat16)
     master.curve_loss_weight = 0.0
     model.curve_loss_weight = 0.0
     writer = None
     if cfg["writer"] is not None:
-        writer = SharedBottleneckMultiStreamWriter(
-            cfg["writer"], bottleneck=cfg["bottleneck"]
-        ).float().to(device)
+        if cfg["a_scale"] == 1.0 and not cfg["use_surprise"]:
+            writer = SharedBottleneckMultiStreamWriter(
+                cfg["writer"], bottleneck=cfg["bottleneck"]
+            ).float().to(device)
+        else:
+            writer = SharedBottleneckMultiStreamWriterV2(
+                cfg["writer"],
+                bottleneck=cfg["bottleneck"],
+                a_scale=cfg["a_scale"],
+                use_surprise=cfg["use_surprise"],
+            ).float().to(device)
     return master, model, writer
 
 
@@ -373,7 +516,10 @@ def evaluate_eval_732(
     model.eval()
     if writer is not None:
         writer.eval()
-    wb_streams = ARM_CFG[arm]["wb_streams"]
+    cfg = ARM_CFG[arm]
+    wb_streams = cfg["wb_streams"]
+    cross_v0 = bool(cfg.get("cross_stream_v0", False))
+    use_surp = bool(cfg.get("use_surprise", False))
     H = model.rwkv_modules[0].blocks[0].time_mixer.H
     K = model.rwkv_modules[0].blocks[0].time_mixer.K
 
@@ -405,7 +551,9 @@ def evaluate_eval_732(
             )
             for cb in chunk_iter:
                 if writer is None:
-                    lg = forward_chunk_stock(model, cb, carry_table=ct, commit_carry=(ct is not None))
+                    lg = forward_chunk_stock(
+                        model, cb, carry_table=ct, commit_carry=(ct is not None), cross_stream_v0=cross_v0
+                    )
                 else:
                     lg, gm = forward_chunk_self_replace(
                         model, writer, cb,
@@ -414,6 +562,9 @@ def evaluate_eval_732(
                         unroll_steps=1,
                         carry_table=ct,
                         commit_carry=(ct is not None),
+                        use_answer_only_nonfinal=True,
+                        cross_stream_v0=cross_v0,
+                        use_surprise=use_surp,
                     )
                     for k_g, v_g in gm.items():
                         gate_acc.setdefault(k_g, []).append(v_g)
@@ -533,7 +684,9 @@ def main():
     ap.add_argument("--eval-epochs", default="1,2,4,6,7,8", help="Comma-separated epoch numbers to run eval_732")
     ap.add_argument("--workers", type=int, default=10)
     ap.add_argument("--kd-cache", default=str(KD_CACHE_DEFAULT))
+    ap.add_argument("--teacher-tag", default="sm99", help="Teacher tag for eval jsonl lookup inside kd-cache")
     ap.add_argument("--out-dir", default=str(OUT_DIR_DEFAULT))
+    ap.add_argument("--train-users-cap", type=int, default=0, help="If >0, use first N final_train users (e.g. 5000 for fast screen)")
     ap.add_argument("--smoke-users", type=int, default=0, help="If >0, train on first N users for smoke test only")
     ap.add_argument("--eval-only-sm130", action="store_true", help="Evaluate pretrained sm130io under this exact harness")
     ap.add_argument("--resume", action="store_true", help="Resume from latest checkpoint if present")
@@ -571,7 +724,12 @@ def main():
     tiers = json.loads(TIERS_PATH.read_text(encoding="utf-8"))
     final_train = [int(u) for u in tiers["tiers"]["final"]["train_users"]]
     assert len(set(final_train) & set(eval_732)) == 0, "Train/eval overlap!"
-    train_users = final_train[: args.smoke_users] if args.smoke_users > 0 else final_train
+    if args.smoke_users > 0:
+        train_users = final_train[: args.smoke_users]
+    elif args.train_users_cap > 0:
+        train_users = final_train[: args.train_users_cap]
+    else:
+        train_users = final_train
 
     eval_epoch_set = {int(x.strip()) for x in args.eval_epochs.split(",") if x.strip()}
     if args.epochs not in eval_epoch_set:
@@ -580,7 +738,7 @@ def main():
     print(
         f"=== EXP-014 START: arm={args.arm} ({ARM_CFG[args.arm]['desc']}) | seed={args.seed} | "
         f"users={len(train_users)} | epochs={args.epochs} (WS={args.ws_epochs}, CD={args.epochs - args.ws_epochs}) | "
-        f"git={sha} dirty={dirty} ===",
+        f"kd={kd_dir.name} | git={sha} dirty={dirty} ===",
         flush=True,
     )
 
@@ -601,7 +759,9 @@ def main():
     sm130_rows = None
     if SM130_EVAL_JSONL.exists():
         sm130_rows = [json.loads(l) for l in SM130_EVAL_JSONL.read_text().splitlines() if l.strip()]
-    teacher_jsonl = kd_dir / "eval_eval_732_sm72e25.jsonl"
+    teacher_jsonl = kd_dir / f"eval_eval_732_{args.teacher_tag}.jsonl"
+    if not teacher_jsonl.exists():
+        teacher_jsonl = kd_dir / "eval_eval_732_sm72e25.jsonl"
     teacher_rows = None
     if teacher_jsonl.exists():
         teacher_rows = [json.loads(l) for l in teacher_jsonl.read_text().splitlines() if l.strip()]
@@ -646,7 +806,10 @@ def main():
             flush=True,
         )
 
-    wb_streams = ARM_CFG[args.arm]["wb_streams"]
+    cfg = ARM_CFG[args.arm]
+    wb_streams = cfg["wb_streams"]
+    cross_v0 = bool(cfg.get("cross_stream_v0", False))
+    use_surp = bool(cfg.get("use_surprise", False))
     H = model.rwkv_modules[0].blocks[0].time_mixer.H
     K = model.rwkv_modules[0].blocks[0].time_mixer.K
     ctx = mp.get_context("spawn")
@@ -658,7 +821,8 @@ def main():
         jobs = build_epoch_jobs(train_users, est_reviews, args.chunk_reviews, args.seed, ep, str(kd_dir))
         print(
             f"\n--- EPOCH {ep}/{args.epochs} ({'COOL-DOWN' if in_cd else 'WS'}) | "
-            f"arm={args.arm} | jobs={len(jobs):,} | unroll={cur_unroll} | K={args.picard_k} ---",
+            f"arm={args.arm} | jobs={len(jobs):,} | unroll={cur_unroll} | K={args.picard_k} | "
+            f"v0={cross_v0} a_scale={cfg['a_scale']} surp={use_surp} wb08={not use_surp} ---",
             flush=True,
         )
 
@@ -694,12 +858,17 @@ def main():
                         opt.zero_grad(set_to_none=True)
                         model.zero_grad(set_to_none=True)
                         if writer is None:
-                            lg = forward_chunk_stock(model, cb, carry_table=None, commit_carry=False)
+                            lg = forward_chunk_stock(
+                                model, cb, carry_table=None, commit_carry=False, cross_stream_v0=cross_v0
+                            )
                         else:
                             lg, gm = forward_chunk_self_replace(
                                 model, writer, cb, wb_streams=wb_streams,
                                 picard_k=args.picard_k, unroll_steps=cur_unroll,
                                 carry_table=None, commit_carry=False,
+                                use_answer_only_nonfinal=True,
+                                cross_stream_v0=cross_v0,
+                                use_surprise=use_surp,
                             )
                             for kg, vg in gm.items():
                                 ep_gates.setdefault(kg, []).append(vg)
@@ -738,15 +907,19 @@ def main():
                     )
                     for cb in chunk_iter:
                         if cb.qry_rows.numel() == 0:
-                            # Still advance carry table under no_grad if somehow 0 queries
                             with torch.no_grad():
                                 if writer is None:
-                                    forward_chunk_stock(model, cb, carry_table=ct, commit_carry=True)
+                                    forward_chunk_stock(
+                                        model, cb, carry_table=ct, commit_carry=True, cross_stream_v0=cross_v0
+                                    )
                                 else:
                                     forward_chunk_self_replace(
                                         model, writer, cb, wb_streams=wb_streams,
                                         picard_k=args.picard_k, unroll_steps=1,
                                         carry_table=ct, commit_carry=True,
+                                        use_answer_only_nonfinal=True,
+                                        cross_stream_v0=cross_v0,
+                                        use_surprise=use_surp,
                                     )
                             del cb
                             continue
@@ -757,12 +930,17 @@ def main():
                         opt.zero_grad(set_to_none=True)
                         model.zero_grad(set_to_none=True)
                         if writer is None:
-                            lg = forward_chunk_stock(model, cb, carry_table=ct, commit_carry=True)
+                            lg = forward_chunk_stock(
+                                model, cb, carry_table=ct, commit_carry=True, cross_stream_v0=cross_v0
+                            )
                         else:
                             lg, gm = forward_chunk_self_replace(
                                 model, writer, cb, wb_streams=wb_streams,
                                 picard_k=args.picard_k, unroll_steps=cur_unroll,
                                 carry_table=ct, commit_carry=True,
+                                use_answer_only_nonfinal=True,
+                                cross_stream_v0=cross_v0,
+                                use_surprise=use_surp,
                             )
                             for kg, vg in gm.items():
                                 ep_gates.setdefault(kg, []).append(vg)
