@@ -91,16 +91,18 @@ def _worker_prepare_user(job):
 
 
 @torch.no_grad()
-def infer_user_logits_and_targets(model, chunks, u_lazy, meta, device):
-    """Run exact carried-state `sm72e25` across all chunks of a user.
+def infer_user_logits_and_targets(model, chunks, u_lazy, meta, device, gpu_budget_mib: float = 12288.0):
+    """Run exact carried-state teacher across all chunks of a user.
     Returns `(logits_q [n_qry, 4] fp32 on GPU, q_rating [n_qry] long on GPU, q_y [n_qry] fp32 on GPU)`.
     """
+    tm0 = model.rwkv_modules[0].blocks[0].time_mixer
+    H, K = tm0.H, tm0.K
     n_chunks = len(chunks) if chunks is not None else len(meta["ranges"])
     ct = (
         None
         if n_chunks == 1
         else SimpleCarryTable(
-            meta["entities"], model.layer_steps, model.d_model, 2, 32, device, gpu_budget_mib=4096.0
+            meta["entities"], model.layer_steps, model.d_model, H, K, device, gpu_budget_mib=gpu_budget_mib
         )
     )
     q_logits_parts = []
@@ -135,9 +137,13 @@ def infer_user_logits_and_targets(model, chunks, u_lazy, meta, device):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--teacher-preset", default="w64", help="variants.build preset (e.g. 'w64' for sm72e25, 'fork' for sm99)")
+    ap.add_argument("--teacher-ckpt", default=str(TEACHER_CKPT))
+    ap.add_argument("--teacher-tag", default="sm72e25")
     ap.add_argument("--cache-dir", default=str(CACHE_DIR_DEFAULT))
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--chunk-reviews", type=int, default=65536)
+    ap.add_argument("--gpu-budget-mib", type=float, default=12288.0)
     ap.add_argument("--seed", type=int, default=2025)
     ap.add_argument("--skip-eval", action="store_true")
     ap.add_argument("--smoke-users", type=int, default=0, help="If >0, only process first N train users as smoke test.")
@@ -146,6 +152,7 @@ def main():
     cache_dir = Path(args.cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
+    teacher_ckpt = Path(args.teacher_ckpt)
 
     tiers = json.loads(TIERS_PATH.read_text(encoding="utf-8"))
     final_train = [int(u) for u in tiers["tiers"]["final"]["train_users"]]
@@ -153,21 +160,23 @@ def main():
     eval_732 = pools["eval_732"]
     assert len(set(final_train) & set(eval_732)) == 0, "Train/eval overlap!"
 
-    print(f"Loading leak-free teacher sm72e25 ({TEACHER_CKPT})...", flush=True)
-    m72_f32 = variants.build("w64").float()
-    m72_f32.load_state_dict(torch.load(TEACHER_CKPT, map_location="cpu", weights_only=False), strict=True)
-    model = variants.build("w64").to(device).selective_cast(torch.bfloat16)
-    model.copy_downcast_(m72_f32.to(device), dtype=torch.bfloat16)
-    del m72_f32
+    print(f"Loading leak-free teacher {args.teacher_tag} ({args.teacher_preset}, {teacher_ckpt})...", flush=True)
+    m_f32 = variants.build(args.teacher_preset).float()
+    m_f32.load_state_dict(torch.load(teacher_ckpt, map_location="cpu", weights_only=False), strict=True)
+    n_params = sum(p.numel() for p in m_f32.parameters())
+    model = variants.build(args.teacher_preset).to(device).selective_cast(torch.bfloat16)
+    model.copy_downcast_(m_f32.to(device), dtype=torch.bfloat16)
+    del m_f32
     model.eval()
+    print(f"Teacher ready: {args.teacher_tag} ({n_params:,} params, d={model.d_model}, layers={len(model.layer_steps)})", flush=True)
 
     ctx = mp.get_context("spawn")
 
-    # 1) Evaluate sm72e25 teacher on ALL 732 unseen whole-history users
-    eval_summary_path = cache_dir / "teacher_sm72e25_eval_732.json"
-    eval_jsonl_path = cache_dir / "eval_eval_732_sm72e25.jsonl"
+    # 1) Evaluate teacher on ALL 732 unseen whole-history users
+    eval_summary_path = cache_dir / f"teacher_{args.teacher_tag}_eval_732.json"
+    eval_jsonl_path = cache_dir / f"eval_eval_732_{args.teacher_tag}.jsonl"
     if (not args.skip_eval) and (args.smoke_users == 0) and (not eval_summary_path.exists()):
-        print(f"\n=== EVALUATING TEACHER sm72e25 ON ALL {len(eval_732)} UNSEEN USERS (eval_732) ===", flush=True)
+        print(f"\n=== EVALUATING TEACHER {args.teacher_tag} ON ALL {len(eval_732)} UNSEEN USERS (eval_732) ===", flush=True)
         t0 = time.perf_counter()
         rows = []
         ev_raw = 0
@@ -178,7 +187,7 @@ def main():
             ):
                 if meta is None:
                     continue
-                sel, qr, qy = infer_user_logits_and_targets(model, chunks, u_lazy, meta, device)
+                sel, qr, qy = infer_user_logits_and_targets(model, chunks, u_lazy, meta, device, gpu_budget_mib=args.gpu_budget_mib)
                 del chunks, u_lazy
                 gq = torch.from_numpy(meta["gaps_qry"]).to(device)
                 ce_sum = float(F.cross_entropy(sel, qr, reduction="sum").item())
@@ -217,21 +226,21 @@ def main():
             base_rows = [json.loads(l) for l in base_path.read_text().splitlines() if l.strip()]
             vs_sm130 = paired_bootstrap(rows, base_rows)
         summary = {
-            "teacher": "sm72e25 (13L w64, 331,511 params)",
+            "teacher": f"{args.teacher_tag} ({args.teacher_preset}, {n_params:,} params)",
             "chunk_reviews": args.chunk_reviews,
             "eval_seconds": time.perf_counter() - t0,
             "metrics": {"rw_bce": rw_b, "ua_bce": ua_b, "rw_ce": rw_c, "ua_auc": ua_a, "n_imm": tot_n},
             "vs_sm130io": vs_sm130,
         }
         eval_summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        print(f"=== TEACHER sm72e25 eval_732: rw_BCE={rw_b:.6f} | ua_BCE={ua_b:.6f} | rw_CE={rw_c:.6f} | AUC={ua_a:.5f} ===", flush=True)
+        print(f"=== TEACHER {args.teacher_tag} eval_732: rw_BCE={rw_b:.6f} | ua_BCE={ua_b:.6f} | rw_CE={rw_c:.6f} | AUC={ua_a:.5f} ===", flush=True)
         if vs_sm130:
             print(f"  vs sm130io: rw={vs_sm130['rw_bce_pct']:+.4f}% CI=[{vs_sm130['rw_bce_ci95'][0]:+.4f},{vs_sm130['rw_bce_ci95'][1]:+.4f}] | wins={vs_sm130['wins']}", flush=True)
 
     # 2) Build offline KD replay cache for ALL 8,000 final_train users
     target_users = final_train[: args.smoke_users] if args.smoke_users > 0 else final_train
     todo = [u for u in target_users if not (cache_dir / f"{u}.npy").exists()]
-    print(f"\n=== BUILDING sm72e25 KD CACHE FOR {len(target_users)} USERS ({len(target_users)-len(todo)} cached, {len(todo)} todo) ===", flush=True)
+    print(f"\n=== BUILDING {args.teacher_tag} KD CACHE FOR {len(target_users)} USERS ({len(target_users)-len(todo)} cached, {len(todo)} todo) ===", flush=True)
 
     t0 = time.perf_counter()
     tot_raw = 0
@@ -247,7 +256,7 @@ def main():
                     probs = np.empty((0, 4), dtype=np.float16)
                     n_raw = 0
                 else:
-                    sel, _, _ = infer_user_logits_and_targets(model, chunks, u_lazy, meta, device)
+                    sel, _, _ = infer_user_logits_and_targets(model, chunks, u_lazy, meta, device, gpu_budget_mib=args.gpu_budget_mib)
                     del chunks, u_lazy
                     probs = F.softmax(sel, dim=-1).to(torch.float16).cpu().numpy()
                     del sel
@@ -272,7 +281,9 @@ def main():
     if args.smoke_users == 0:
         n_present = sum(1 for u in final_train if (cache_dir / f"{u}.npy").exists())
         manifest = {
-            "teacher": str(TEACHER_CKPT),
+            "teacher": str(teacher_ckpt),
+            "teacher_preset": args.teacher_preset,
+            "teacher_tag": args.teacher_tag,
             "n_train_users": len(final_train),
             "n_cached": n_present,
             "chunk_reviews": args.chunk_reviews,
