@@ -829,3 +829,28 @@
 
 
 
+
+---
+
+## EXP-014 — Full-Convergence 8,000-User Multi-Epoch + Offline KD Recipe Verification (`6L d2_ctl` @ `0.280974`) & Upgrade to Official 2.76M `SM99` Teacher (2026-12-01 → 2026-12-02)
+
+- **Code Commits**:
+  - `7b4dbcee`: `rwkv/model/state_carry_chunks.py` — vectorized `int64`-safe full-user featurization, review-aligned chunking, multi-user packing, `SimpleCarryTable` (host fallback), and carried-state `split_interleave + wkv_state` Self-Replace engine.
+    - FP32 3-chunk vs unbroken parity (`uid=1479`, 60k reviews): `sm72e25` `max_diff=1.10e-5, mean=4.63e-7`; `sm130io` `max_diff=1.62e-5, mean=5.48e-7`; 2-user pack `max_diff=8.58e-6`; 5L `d1_cdn_shared24` zero-gate `2.86e-6`, strict causality `0.000e+00`, chunk-vs-unbroken fixed-point contraction `K=4: 3.68e-2 → K=6: 3.73e-3 → K=10: 1.12e-5 → K=16: 4.77e-6` (`chunk0: 2.86e-6`).
+    - Giant user stress test (`uid=6810`, `3,910,718` reviews = `7,739,314` rows, 82,122 cards): 13L `sm72e25` ran 60 chunks at `405,525 rev/s` in `2.01 GiB` peak VRAM.
+  - `51fe0283`: `scripts/build_sm72e25_kd_cache.py` — leak-free `sm72e25` (`331,511` params, 13L `w64`) offline KD cache over all `8,000` `final_train` users (`505,556,168` Instant queries, `3.77 GiB` float16 in `1,501 s` @ `387.6k rev/s`, 0 overlap with `eval_732`).
+    - Teacher `sm72e25` full `eval_732` (`42,731,403` labels, `artifacts/cache/kd-replay/sm72e25-final8k-e2s/teacher_sm72e25_eval_732.json`): `rw_BCE = 0.280212`, `ua_BCE = 0.271028`, `rw_CE = 0.533319`, `AUC = 0.84586` (`-0.1262% CI [-0.1535, -0.0985]` vs frozen `sm130io`, `473/732 = 64.6%` wins; note two-head `sm72e25` is stronger on long gaps `gap_4096p: -0.250%` but weaker on `gap_1_15: +0.401%`).
+  - `0fc5bd3f`: `scripts/exp014_full_convergence_lab.py` — 8,000-user multi-epoch carried-state (`32,768`-review chunks + packed short users) WSD (`one_minus_sin`) + `expertium_iter53` (`Muon 2.5e-3` + `AdamW 7e-4`, `CLIP=0.5`) trainer. Harness parity check on frozen `sm130io`: `eval_732 rw_BCE = 0.280561` (`115.5 s`, `441.8k rev/s`) vs unbroken `0.280566`.
+- **Arm 14a — From-Scratch 6-Layer `d2_ctl` (`w64-c1-d2p1u1`, `185,057` params, `seed=2025`, 8 Epochs = `4,655,541,792` Unbroken Reviews, 6 WS `α=0.9` + 2 CD `α=0.5`, `sm72e25` KD)**:
+  - Throughput: `~149.7k rev/s` (`~64.8 min/epoch`, `~20,915` updates/epoch, `167,360` total updates; `48` skipped NaNs in Ep4, `0` NaNs in Ep1/2/3/5/6/7/8; cleanly resumed at Ep7 from atomic `ep6.pth` after a server PTY restart).
+  - **Full `eval_732` Convergence Trajectory (`42,731,403` unseen labels, `artifacts/cross-card-wb/exp014-converged8k/d2_ctl_s2025_history.json`)**:
+    - `Ep1` (WS, peak LR): `rw_BCE = 0.288610`, `ua_BCE = 0.279055`, `rw_CE = 0.549094`, `AUC = 0.83842` (`+2.8670%` vs `sm130io`)
+    - `Ep2` (WS, peak LR): `rw_BCE = 0.287603`, `ua_BCE = 0.277490`, `rw_CE = 0.546058`, `AUC = 0.83890` (`+2.5083%` vs `sm130io`)
+    - `Ep4` (WS, peak LR): `rw_BCE = 0.283125`, `ua_BCE = 0.273729`, `rw_CE = 0.540874`, `AUC = 0.84219` (`+0.9119%` vs `sm130io`)
+    - `Ep6` (WS end): `rw_BCE = 0.283410`, `ua_BCE = 0.274088`, `rw_CE = 0.541351`, `AUC = 0.84221` (`+1.0136%` vs `sm130io`)
+    - `Ep7` (CD1 `lr: 7e-4 → 2.05e-4`, `α=0.5`): `rw_BCE = 0.281555`, `ua_BCE = 0.272222`, `rw_CE = 0.536127`, `AUC = 0.84432` (`+0.3525%` vs `sm130io`)
+    - **`Ep8` (CD2 `lr: 2.05e-4 → 0`, `α=0.5`)**: **`rw_BCE = 0.280974`**, `ua_BCE = 0.271697`, `rw_CE = 0.534936`, **`AUC = 0.84484`**, `eval_464 = 0.275745`, `fresh_268 = 0.290778` (**`+0.1453% CI [+0.1158, +0.1785]` vs 43-epoch big-teacher `sm130io = 0.280566`**, `wins = 166/732 = 22.7%`).
+- **Strategic Pivot (User Directive)**:
+  - The 8-epoch scratch WSD recipe is validated: even with the smaller 331k two-head `sm72e25` teacher (`0.280212`), it converged from scratch to `0.280974` (`+0.145%` of 43-epoch `sm130io`).
+  - Downloaded the exact official leak-free **2.76M-parameter Big Instant-Only teacher `SM99`** (`rwkv-family-2026-11-28/rwkv-big-instant-only.zip` → `artifacts/models/rwkv-big-io-2026-11-28/rwkv-big-instant-only/master.pth`, `variants.build("fork")`, `strict=True`, trained strictly on `uid 5000–10000`, verified `0` overlap with `eval_732` `uid 4–4994`).
+  - Per user direction ("only care about Instant head; beat frozen `sm130io = 0.280566` directly without spending further GPU hours retraining control baselines"): next build the `SM99` 8,000-user KD cache, add exact `WB08` (answer-only non-final Picard + cached `features2card`), screen high-leverage 5L-v2 upgrades (cross-stream `v0` residual `+0` params, Householder `a_eff ∈ (0,2)`, causal surprise `y_true - p_query`), and train the 5L champion directly with `SM99` KD to strictly beat frozen `sm130io` (`< 0.280566`).
