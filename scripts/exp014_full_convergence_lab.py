@@ -131,6 +131,56 @@ ARM_CFG = {
         "use_surprise": False,
         "desc": "5L w64-c1-d1p1u1 + B=24 shared 3-stream Self-Replace (183,756 params)",
     },
+    "d1_cdn_shared24_hh": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 2.0,
+        "use_surprise": False,
+        "desc": "5L + B=24 3-stream SR + Householder a in (0,2) (183,756 params, +0 extra)",
+    },
+    "d1_cdn_shared24_ucm": {
+        "arch": {"base": "w64-c1-d1p1u1", "strip_cmix": ("preset_id:0",)},
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": False,
+        "desc": "5L + user:0 ChannelMixer + B=24 3-stream SR (192,135 params / 178,360 active, +0 B/card)",
+    },
+    "d1_cdn_shared24_surp": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": True,
+        "desc": "5L + B=24 3-stream SR + Causal Surprise y-p (183,876 params, +120 extra)",
+    },
+    "d1_cdn_shared24_ucm_hh": {
+        "arch": {"base": "w64-c1-d1p1u1", "strip_cmix": ("preset_id:0",)},
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 2.0,
+        "use_surprise": False,
+        "desc": "5L + user:0 CM + B=24 3-stream SR + Householder a in (0,2) (192,135 params)",
+    },
+    "d1_cdn_shared24_ucm_surp": {
+        "arch": {"base": "w64-c1-d1p1u1", "strip_cmix": ("preset_id:0",)},
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": True,
+        "desc": "5L + user:0 CM + B=24 3-stream SR + Causal Surprise y-p (192,255 params)",
+    },
     "d1_cdn_shared24_v0": {
         "arch": "w64-c1-d1p1u1",
         "writer": ("card", "deck", "note"),
@@ -139,7 +189,7 @@ ARM_CFG = {
         "cross_stream_v0": True,
         "a_scale": 1.0,
         "use_surprise": False,
-        "desc": "5L + B=24 3-stream SR + Cross-Stream v0 Value Residual (183,756 params, +0 extra)",
+        "desc": "5L + B=24 3-stream SR + Cross-Stream v0 Value Residual (185,024 params)",
     },
     "d1_cdn_shared24_v0_hh": {
         "arch": "w64-c1-d1p1u1",
@@ -735,8 +785,9 @@ def main():
     if args.epochs not in eval_epoch_set:
         eval_epoch_set.add(args.epochs)
 
+    exp_tag = out_dir.name
     print(
-        f"=== EXP-014 START: arm={args.arm} ({ARM_CFG[args.arm]['desc']}) | seed={args.seed} | "
+        f"=== [{exp_tag}] START: arm={args.arm} ({ARM_CFG[args.arm]['desc']}) | seed={args.seed} | "
         f"users={len(train_users)} | epochs={args.epochs} (WS={args.ws_epochs}, CD={args.epochs - args.ws_epochs}) | "
         f"kd={kd_dir.name} | git={sha} dirty={dirty} ===",
         flush=True,
@@ -1089,7 +1140,7 @@ def main():
         history["epochs"].append(ep_rec)
         history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
 
-    print(f"\n=== EXP-014 COMPLETE: arm={args.arm} s{args.seed} -> {history_path} ===", flush=True)
+    print(f"\n=== [{exp_tag}] COMPLETE: arm={args.arm} s{args.seed} -> {history_path} ===", flush=True)
 
 
 if __name__ == "__main__":
