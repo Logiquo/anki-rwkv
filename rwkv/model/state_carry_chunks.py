@@ -667,6 +667,95 @@ class SimpleCarryTable:
             slot["cm"].index_copy_(0, tgt, cm.index_select(0, hit).to(self.store_device, dtype=self.shift_dtype))
 
 
+class CardFastToSlowConsolidation(nn.Module):
+    """WB21-B2: One-way Fast (H2,H3) -> Slow (H0,H1) cross-head consolidation inside `card:0`.
+
+    Aligned with RWKV-7's native decay_speed init where H2,H3 have faster decay (short-horizon
+    episodic) and H0,H1 have slower decay (long-horizon semantic). Uses ONLY existing `wkv_state`
+    (H=2, K=16 sequentially), adds +0 B persistent state (same 4x16x16 split 2+2), K=1 zero
+    extra Picard coupling, and exact 0.000e+00 zero-init identity at step 0.
+    """
+
+    def __init__(self, d_model: int = 64, head_dim: int = 16, bottleneck: int = 16):
+        super().__init__()
+        self.half_c = 2 * head_dim
+        self.head_dim = head_dim
+        self.norm_fast = nn.LayerNorm(self.half_c)
+        self.fc = nn.Linear(self.half_c + d_model, bottleneck)
+        self.W_gate = nn.Linear(bottleneck, 2)
+        nn.init.zeros_(self.W_gate.weight)
+        nn.init.constant_(self.W_gate.bias, -3.0)
+        self.W_v = nn.Linear(bottleneck, self.half_c, bias=False)
+        self.W_a = nn.Linear(bottleneck, self.half_c, bias=False)
+        nn.init.zeros_(self.W_v.weight)
+        nn.init.zeros_(self.W_a.weight)
+
+    def forward(self, out_fast_BT2K: torch.Tensor, x_BTC: torch.Tensor):
+        B, T, _, K = out_fast_BT2K.shape
+        nf = self.norm_fast(out_fast_BT2K.reshape(B, T, self.half_c))
+        h = F.silu(self.fc(torch.cat([nf, x_BTC], dim=-1)))
+        c_gate = torch.sigmoid(self.W_gate(h)).view(B, T, 2, 1)
+        dv_slow = c_gate * self.W_v(h).view(B, T, 2, K)
+        da_slow = c_gate * self.W_a(h).view(B, T, 2, K)
+        return dv_slow, da_slow
+
+
+class EntityCrossAttentionReadout(nn.Module):
+    """WB20a: Query-Only Looped (L=2) 6-Token Cross-Entity Attention over RWKV streams.
+
+    Operates strictly per Query row on [x0, Δ_card, Δ_deck, Δ_note, Δ_preset, Δ_user] in R^{6x64},
+    runs L weight-tied rounds of 6x6 Multi-Head Self-Attention + SwiGLU FFN in d_attn=32 (H=4, K=8),
+    and adds zero-init W_merge(E_0 + attn_pool(E)) residually to h_user before prehead_norm/head_p.
+    Exact active params (+14,752 at ffn_dim=56 -> 184,733 total active < 185,057); zero shared
+    weights with writer; bit-identical Answer path; +0 B persistent state.
+    """
+
+    def __init__(self, d_model: int = 64, d_attn: int = 32, n_heads: int = 4, ffn_dim: int = 56, n_loops: int = 2):
+        super().__init__()
+        assert d_attn % n_heads == 0
+        self.d_model = d_model
+        self.d_attn = d_attn
+        self.n_heads = n_heads
+        self.head_dim = d_attn // n_heads
+        self.n_loops = int(n_loops)
+
+        self.in_norms = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(6)])
+        self.proj_in = nn.Linear(d_model, d_attn, bias=False)
+        self.tok_emb = nn.Parameter(torch.zeros(1, 6, d_attn))
+        nn.init.normal_(self.tok_emb, std=0.02)
+
+        self.norm1 = nn.LayerNorm(d_attn)
+        self.W_qkv = nn.Linear(d_attn, 3 * d_attn, bias=False)
+        self.W_o = nn.Linear(d_attn, d_attn, bias=False)
+        self.norm2 = nn.LayerNorm(d_attn)
+        self.W_gv = nn.Linear(d_attn, 2 * ffn_dim, bias=False)
+        self.W_ffn = nn.Linear(ffn_dim, d_attn, bias=False)
+
+        self.out_norm = nn.LayerNorm(d_attn)
+        self.pool_score = nn.Parameter(torch.zeros(d_attn))
+        self.W_merge = nn.Linear(d_attn, d_model, bias=False)
+        nn.init.zeros_(self.W_merge.weight)
+
+    def forward(self, tokens_list: list[torch.Tensor]) -> torch.Tensor:
+        normed = torch.stack([ln(t.float()) for ln, t in zip(self.in_norms, tokens_list)], dim=1)
+        E = self.proj_in(normed) + self.tok_emb
+        Q = E.size(0)
+        H, K = self.n_heads, self.head_dim
+        for _ in range(self.n_loops):
+            h = self.norm1(E)
+            q, k, v = self.W_qkv(h).view(Q, 6, 3, H, K).unbind(dim=2)
+            q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            att = F.softmax(torch.matmul(q, k.transpose(-2, -1)) * (K ** -0.5), dim=-1)
+            a = torch.matmul(att, v).transpose(1, 2).reshape(Q, 6, self.d_attn)
+            E = E + self.W_o(a)
+            u, g = self.W_gv(self.norm2(E)).chunk(2, dim=-1)
+            E = E + self.W_ffn(F.silu(u) * g)
+        E_out = self.out_norm(E)
+        w_pool = F.softmax((E_out * self.pool_score).sum(dim=-1, keepdim=True), dim=1)
+        e_pool = (w_pool * E_out).sum(dim=1)
+        return self.W_merge(E_out[:, 0, :] + e_pool)
+
+
 class BilinearTokenShift(nn.Module):
     """WB17: Bilinear token shift `U(LN(P(x_t) * Q(x_{t-1})))` mixed into the 8 RWKV-7 branches.
 
@@ -741,13 +830,15 @@ def carry_layer(
     else:
         v_lerp = torch.sigmoid(tm.v_lora_simple(v_BTC))
         v_BTC = torch.lerp(tm.W_v(v_BTC), v0_BTC, v_lerp)
-    a_BTC = torch.sigmoid(tm.a_lora_simple(a_BTC))
+    a_logit_BTC = tm.a_lora_simple(a_BTC)
+    a_BTC = torch.sigmoid(a_logit_BTC)
     g_BTC = tm.lora_B_g(torch.sigmoid(tm.lora_A_g(g_BTC)))
     _d = -0.5 - F.softplus(-tm.d_lora_mlp(d_BTC))
     w_BTC = torch.exp(-torch.exp(_d.float()))
 
     r_BTHK = r_BTC.view(B, T, H, K)
-    v_BTHK = v_scale.unsqueeze(-1) * F.normalize(v_BTC.view(B, T, H, K), dim=-1, p=2.0)
+    v_raw_BTHK = v_BTC.view(B, T, H, K)
+    v_BTHK = v_scale.unsqueeze(-1) * F.normalize(v_raw_BTHK, dim=-1, p=2.0)
     w_BTHK = w_BTC.view(B, T, H, K)
     a_BTHK = a_BTC.view(B, T, H, K)
     k_BTHK = k_scale.unsqueeze(-1) * F.normalize(k_BTC.view(B, T, H, K), dim=-1, p=2.0)
@@ -760,7 +851,74 @@ def carry_layer(
         state0 = torch.zeros(B, H, K, K, dtype=torch.float32, device=device)
 
     tdr_ctx = None
-    if virt_tuple is None:
+    f2s_bridge = getattr(tm, "f2s_bridge", None)
+    if f2s_bridge is not None:
+        # WB21-B2: One-way Fast (H2,H3) -> Slow (H0,H1) consolidation using stock wkv_state (H=2, K=16)
+        assert H == 4, f"WB21-B2 requires H=4, got H={H}"
+        if virt_tuple is None:
+            out_f, st_f = wkv_state(
+                r_BTHK[:, :, 2:, :].contiguous(),
+                k_BTHK[:, :, 2:, :].contiguous(),
+                v_BTHK[:, :, 2:, :].contiguous(),
+                w_BTHK[:, :, 2:, :].contiguous(),
+                a_BTHK[:, :, 2:, :].contiguous(),
+                kd_BTHK[:, :, 2:, :].contiguous(),
+                skip,
+                state0[:, 2:, :, :].contiguous(),
+            )
+            dv_s, da_s = f2s_bridge(out_f, x_BTC)
+            v_s = v_scale[:, :, :2].unsqueeze(-1) * F.normalize(v_raw_BTHK[:, :, :2, :] + dv_s, dim=-1, p=2.0)
+            a_s = torch.sigmoid(a_logit_BTC.view(B, T, H, K)[:, :, :2, :] + da_s)
+            kd_s = kd_BTHK[:, :, :2, :].contiguous()
+            k_s = (kd_s * a_s).contiguous()
+            out_s, st_s = wkv_state(
+                r_BTHK[:, :, :2, :].contiguous(),
+                k_s,
+                v_s.contiguous(),
+                w_BTHK[:, :, :2, :].contiguous(),
+                a_s.contiguous(),
+                kd_s,
+                skip,
+                state0[:, :2, :, :].contiguous(),
+            )
+        else:
+            kv, vv, av, kdv = virt_tuple
+            dt = r_BTHK.dtype
+            def _pack2(real_t, virt_t):
+                return torch.stack([real_t, virt_t], dim=2).reshape(B, 2 * T, 2, K)
+            sk2 = torch.stack([skip, skip], dim=2).reshape(B, 2 * T)
+            out2_f, st_f = wkv_state(
+                _pack2(r_BTHK[:, :, 2:, :], torch.zeros_like(r_BTHK[:, :, 2:, :])),
+                _pack2(k_BTHK[:, :, 2:, :], kv[:, :, 2:, :].to(dt)),
+                _pack2(v_BTHK[:, :, 2:, :], vv[:, :, 2:, :].to(dt)),
+                _pack2(w_BTHK[:, :, 2:, :], torch.ones_like(w_BTHK[:, :, 2:, :])),
+                _pack2(a_BTHK[:, :, 2:, :], av[:, :, 2:, :].to(dt)),
+                _pack2(kd_BTHK[:, :, 2:, :], kdv[:, :, 2:, :].to(dt)),
+                sk2,
+                state0[:, 2:, :, :].contiguous(),
+            )
+            out_f = out2_f[:, 0::2, :, :].contiguous()
+            dv_s, da_s = f2s_bridge(out_f, x_BTC)
+            v_s = v_scale[:, :, :2].unsqueeze(-1) * F.normalize(v_raw_BTHK[:, :, :2, :] + dv_s, dim=-1, p=2.0)
+            a_s = torch.sigmoid(a_logit_BTC.view(B, T, H, K)[:, :, :2, :] + da_s)
+            kd_s = kd_BTHK[:, :, :2, :]
+            k_s = kd_s * a_s
+            out2_s, st_s = wkv_state(
+                _pack2(r_BTHK[:, :, :2, :], torch.zeros_like(r_BTHK[:, :, :2, :])),
+                _pack2(k_s, kv[:, :, :2, :].to(dt)),
+                _pack2(v_s, vv[:, :, :2, :].to(dt)),
+                _pack2(w_BTHK[:, :, :2, :], torch.ones_like(w_BTHK[:, :, :2, :])),
+                _pack2(a_s, av[:, :, :2, :].to(dt)),
+                _pack2(kd_s, kdv[:, :, :2, :].to(dt)),
+                sk2,
+                state0[:, :2, :, :].contiguous(),
+            )
+            out_s = out2_s[:, 0::2, :, :].contiguous()
+        out_BTHK = torch.cat([out_s, out_f], dim=2).contiguous()
+        state_T = torch.cat([st_s, st_f], dim=1).contiguous()
+        k_BTHK = torch.cat([k_s, k_BTHK[:, :, 2:, :]], dim=2)
+        v_BTHK = torch.cat([v_s, v_BTHK[:, :, 2:, :]], dim=2)
+    elif virt_tuple is None:
         out_BTHK, state_T = wkv_state(r_BTHK, k_BTHK, v_BTHK, w_BTHK, a_BTHK, kd_BTHK, skip, state0)
         if return_tdr_ctx:
             tdr_ctx = (k_BTHK, v_BTHK, w_BTHK, a_BTHK, kd_BTHK, skip, state0, False)
@@ -914,6 +1072,8 @@ def forward_chunk_self_replace(
     use_surprise: bool = False,
     use_tdr: bool = False,
     tdr_context_free: bool = False,
+    attn_readout: Optional[nn.Module] = None,
+    freeze_trunk_for_attn: bool = False,
 ):
     """Carried-state Picard Self-Replace forward via `split_interleave + wkv_state`.
 
@@ -945,7 +1105,7 @@ def forward_chunk_self_replace(
     # WB08: Cache `features2card(bs)` outside the Picard loop (recompute with grad only once when grad starts)
     x0_nograd: Optional[torch.Tensor] = None
     x0_grad: Optional[torch.Tensor] = None
-    first_grad_pass = (picard_k - unroll_steps) if outer_grad else picard_k
+    first_grad_pass = picard_k if freeze_trunk_for_attn else ((picard_k - unroll_steps) if outer_grad else picard_k)
     if first_grad_pass > 0:
         with torch.no_grad():
             x0_nograd = model.features2card(bs)
@@ -997,6 +1157,9 @@ def forward_chunk_self_replace(
             x0_last: Optional[torch.Tensor] = None
             if is_last and use_tdr and tdr_context_free:
                 x0_last = x if pass_grad else x.clone()
+            attn_steps: Optional[list[torch.Tensor]] = None
+            if is_last and attn_readout is not None:
+                attn_steps = [x if pass_grad else x.clone()]
 
             if ans_only:
                 cur_fg, cur_fs, cur_fp, cur_ft = chunk.ans_fg, chunk.ans_fs, chunk.ans_fp, chunk.ans_ft
@@ -1115,6 +1278,8 @@ def forward_chunk_self_replace(
                 if want_tdr:
                     h_stream_last[i] = x if pass_grad else x.clone()
                     tdr_ctx_by_stream[i] = tdr_ctxs
+                if attn_steps is not None:
+                    attn_steps.append(x if pass_grad else x.clone())
 
                 if is_last and carry_table is not None and commit_carry:
                     carry_table.commit(i, l, c_codes, c_tm, c_S, c_cm, c_hns)
@@ -1182,6 +1347,29 @@ def forward_chunk_self_replace(
                     pre_relu = model.head_p[0](x_norm).float() + writer.tdr_head(o_cat)
                     logits = model.p_linear(F.relu(pre_relu))
                     del o_parts, o_cat, h_stream_last
+                elif attn_readout is not None:
+                    # WB20a: Query-Only Looped 6-Token Cross-Entity Attention Readout
+                    head_grad = outer_grad and (pass_grad or freeze_trunk_for_attn)
+                    with torch.set_grad_enabled(head_grad):
+                        q_idx = chunk.qry_rows
+                        if q_idx.numel() > 0:
+                            q_toks = [attn_steps[0].index_select(0, q_idx)]
+                            for s_i in range(len(attn_steps) - 1):
+                                q_toks.append(
+                                    attn_steps[s_i + 1].index_select(0, q_idx) - attn_steps[s_i].index_select(0, q_idx)
+                                )
+                            delta_q = attn_readout(q_toks).to(x.dtype)
+                            x_q = x.index_select(0, q_idx) + delta_q
+                            lg_q = instant_head_logits(model, x_q.unsqueeze(0)).squeeze(0)
+                            logits = x.new_zeros((x.size(0), 4), dtype=lg_q.dtype)
+                            if head_grad:
+                                logits = logits.index_copy(0, q_idx, lg_q)
+                            else:
+                                logits.index_copy_(0, q_idx, lg_q)
+                            del q_toks, delta_q, x_q, lg_q
+                        else:
+                            logits = x.new_zeros((x.size(0), 4), dtype=torch.float32)
+                    del attn_steps
                 else:
                     logits = instant_head_logits(model, x.unsqueeze(0)).squeeze(0)
 
