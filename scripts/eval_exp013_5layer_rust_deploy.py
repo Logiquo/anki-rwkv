@@ -712,13 +712,13 @@ def main():
     # Load TRUE FP32 master weights (zero BF16 downcast!)
     ctl6_f32, _, _ = build_5l_arm("d2_ctl", "scratch", DEFAULT_CKPT, device)
     sd6 = torch.load(args.ctl6_ckpt, map_location="cpu", weights_only=False)
-    ctl6_f32.load_state_dict(sd6["master"])
+    ctl6_f32.load_state_dict(sd6["master"] if isinstance(sd6, dict) and "master" in sd6 else sd6)
     ctl6_f32 = ctl6_f32.float().eval()
 
     ch5_f32, _, ex5_f32 = build_5l_arm("d1_cdn_shared24", "scratch", DEFAULT_CKPT, device)
     sd5 = torch.load(args.champ5_ckpt, map_location="cpu", weights_only=False)
     ch5_f32.load_state_dict(sd5["master"])
-    ex5_f32.load_state_dict(sd5["extra_mod"])
+    ex5_f32.load_state_dict(sd5["extra_mod"] if "extra_mod" in sd5 else sd5["writer"])
     ch5_f32 = ch5_f32.float().eval()
     ex5_f32 = ex5_f32.float().eval()
 
