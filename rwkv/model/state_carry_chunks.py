@@ -28,6 +28,7 @@ from typing import Optional
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from rwkv.architecture import DEFAULT_ANKI_RWKV_CONFIG
@@ -666,6 +667,29 @@ class SimpleCarryTable:
             slot["cm"].index_copy_(0, tgt, cm.index_select(0, hit).to(self.store_device, dtype=self.shift_dtype))
 
 
+class BilinearTokenShift(nn.Module):
+    """WB17: Bilinear token shift `U(LN(P(x_t) * Q(x_{t-1})))` mixed into the 8 RWKV-7 branches.
+
+    Zero-initialized `U` guarantees exact bit-for-bit identity with stock token shift at step 0,
+    adds `+0 B` persistent state (reuses existing fp16 `x_shift`), and `bshift_lam` (no 'weight'
+    in name) routes cleanly to AdamW wd=0 while 2D `P/Q/U.weight` route to Muon.
+    """
+
+    def __init__(self, d_model: int = 64, rank: int = 16, init_lam: float = 0.1):
+        super().__init__()
+        self.P = nn.Linear(d_model, rank, bias=False)
+        self.Q = nn.Linear(d_model, rank, bias=False)
+        self.norm = nn.LayerNorm(rank)
+        self.U = nn.Linear(rank, d_model, bias=False)
+        nn.init.zeros_(self.U.weight)
+        self.bshift_lam = nn.Parameter(torch.full((8, 1, 1, d_model), float(init_lam)))
+
+    def forward(self, x_BTC: torch.Tensor, x_shift: torch.Tensor) -> torch.Tensor:
+        z = self.norm(self.P(x_BTC) * self.Q(x_shift))
+        bz = self.U(z)
+        return self.bshift_lam * bz.unsqueeze(0)
+
+
 def _gather_shift(x: torch.Tensor, select: torch.Tensor) -> torch.Tensor:
     return torch.gather(x, dim=1, index=select.unsqueeze(-1).expand(-1, -1, x.size(-1)))
 
@@ -679,9 +703,11 @@ def carry_layer(
     init: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]],
     virt_tuple: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     use_v0_residual: bool = False,
+    return_tdr_ctx: bool = False,
 ):
-    """Run one `VariantRWKV7Layer` from optional carried `init`, with optional `split_interleave` virtual writes
-    and optional `WB12-v0` cross-stream `v0` Value Residual (`use_v0_residual=True`)."""
+    """Run one `VariantRWKV7Layer` from optional carried `init`, with optional `split_interleave` virtual writes,
+    optional `WB12-v0` cross-stream `v0` Value Residual, optional `WB17` bilinear token shift (`tm.bshift`),
+    and optional `WB14` TDR read-only scan context (`return_tdr_ctx=True`)."""
     tm = block.time_mixer
     B, T, C = in_BTC.shape
     H, K = tm.H, tm.K
@@ -700,6 +726,9 @@ def carry_layer(
         x_shift = torch.where(head.unsqueeze(-1), init[1].unsqueeze(1).to(x_shift.dtype), x_shift)
 
     rkvdag = torch.lerp(x_BTC.unsqueeze(0), x_shift.unsqueeze(0), tm.rkvdag_lerp)
+    bshift = getattr(tm, "bshift", None)
+    if bshift is not None:
+        rkvdag = rkvdag + bshift(x_BTC, x_shift)
     r_BTC, k_BTC, v_BTC, d_BTC, a_BTC, g_BTC, k_scale_BTC, v_scale_BTC = rkvdag.unbind(dim=0)
 
     r_BTC = tm.W_r(r_BTC)
@@ -730,8 +759,11 @@ def carry_layer(
     else:
         state0 = torch.zeros(B, H, K, K, dtype=torch.float32, device=device)
 
+    tdr_ctx = None
     if virt_tuple is None:
         out_BTHK, state_T = wkv_state(r_BTHK, k_BTHK, v_BTHK, w_BTHK, a_BTHK, kd_BTHK, skip, state0)
+        if return_tdr_ctx:
+            tdr_ctx = (k_BTHK, v_BTHK, w_BTHK, a_BTHK, kd_BTHK, skip, state0, False)
     else:
         kv, vv, av, kdv = virt_tuple
         dt = r_BTHK.dtype
@@ -744,6 +776,8 @@ def carry_layer(
         sk2 = torch.stack([skip, skip], dim=2).reshape(B, 2 * T)
         out2, state_T = wkv_state(r2, k2, v2, w2, a2, kd2, sk2, state0)
         out_BTHK = out2[:, 0::2, :, :].contiguous()
+        if return_tdr_ctx:
+            tdr_ctx = (k2, v2, w2, a2, kd2, sk2, state0, True)
 
     out_BTC = tm.out_group_norm(out_BTHK.reshape(B * T, C)).view(B, T, C)
     bonus_BTC = ((r_BTHK * tm.bonus * k_BTHK).sum(dim=-1, keepdim=True) * v_BTHK).view(B, T, C)
@@ -753,6 +787,8 @@ def carry_layer(
         final_tm = x_BTC[rows, last].detach()
 
     if block.cmix_stripped:
+        if return_tdr_ctx:
+            return x_out, v0_BTC, (final_tm, state_T.detach(), None, has_nonskip), tdr_ctx
         return x_out, v0_BTC, (final_tm, state_T.detach(), None, has_nonskip)
 
     cm = block.channel_mixer
@@ -765,6 +801,8 @@ def carry_layer(
 
     with torch.no_grad():
         final_cm = xc[rows, last].detach()
+    if return_tdr_ctx:
+        return block.dropout(y), v0_BTC, (final_tm, state_T.detach(), final_cm, has_nonskip), tdr_ctx
     return block.dropout(y), v0_BTC, (final_tm, state_T.detach(), final_cm, has_nonskip)
 
 
@@ -874,6 +912,8 @@ def forward_chunk_self_replace(
     use_answer_only_nonfinal: bool = True,
     cross_stream_v0: bool = False,
     use_surprise: bool = False,
+    use_tdr: bool = False,
+    tdr_context_free: bool = False,
 ):
     """Carried-state Picard Self-Replace forward via `split_interleave + wkv_state`.
 
@@ -884,10 +924,11 @@ def forward_chunk_self_replace(
       `v_lora_simple` (`+0` extra params, `+0 B` state).
     - `WB11`: when `use_surprise=True`, passes strictly causal `[y_true_4 - p_query, has_query]`
       (`5` floats per answer row) from pass `p - 1` into `writer`.
+    - `WB14`: when `use_tdr=True`, on the final Picard pass (`is_last`) performs a Query-Only (`skip=True`)
+      Writer-Tied Top-Down Re-Read `y_s = S_s^{t-1} @ q_s` over `wb_streams` after `user:0` (`+0 B` state,
+      zero Answer-row or Picard perturbation).
     """
     D = model.d_model
-    H = model.rwkv_modules[0].blocks[0].time_mixer.H
-    K = model.rwkv_modules[0].blocks[0].time_mixer.K
     idx_to_sname = {0: "card", 1: "deck", 2: "note", 3: "preset", 4: "user"}
     wb_set = set(wb_streams)
     outer_grad = torch.is_grad_enabled()
@@ -953,6 +994,10 @@ def forward_chunk_self_replace(
             else:
                 x = x0_nograd.index_select(0, ans_rows) if ans_only else x0_nograd.clone()
 
+            x0_last: Optional[torch.Tensor] = None
+            if is_last and use_tdr and tdr_context_free:
+                x0_last = x if pass_grad else x.clone()
+
             if ans_only:
                 cur_fg, cur_fs, cur_fp, cur_ft = chunk.ans_fg, chunk.ans_fs, chunk.ans_fp, chunk.ans_ft
                 cur_lens, cur_tss, cur_sks, cur_ents = (
@@ -971,10 +1016,14 @@ def forward_chunk_self_replace(
             ]
             v0_canon: Optional[torch.Tensor] = None
             next_h_stream_ans: dict[int, torch.Tensor] = {}
+            h_stream_last: dict[int, torch.Tensor] = {}
+            tdr_ctx_by_stream: dict[int, list] = {}
 
             for step_idx, (i, l) in enumerate(model.layer_steps):
                 blk = getattr(getattr(model.rwkv_modules, str(i)).blocks, str(l))
+                H_i, K_i = blk.time_mixer.H, blk.time_mixer.K
                 has_virt = (p > 0) and (l == 0) and (i in wb_set)
+                want_tdr = is_last and use_tdr and (l == 0) and (i in wb_set)
                 use_v0 = cross_stream_v0 and (step_idx > 0) and (l == 0)
                 v0_splits = v0_canon.index_select(0, cur_fg[i]).split(cur_fs[i]) if use_v0 else None
 
@@ -989,6 +1038,7 @@ def forward_chunk_self_replace(
 
                 outs = []
                 v0_outs = [] if (cross_stream_v0 and step_idx == 0) else None
+                tdr_ctxs = [] if want_tdr else None
                 c_codes, c_tm, c_S, c_cm, c_hns = [], [], [], [], []
                 for s, xs in enumerate(x.index_select(0, cur_fg[i]).split(cur_fs[i])):
                     L = cur_lens[i][s]
@@ -1007,16 +1057,23 @@ def forward_chunk_self_replace(
                         None
                         if not has_virt
                         else (
-                            kv_splits[s].view(B_s, L, H, K),
-                            vv_splits[s].view(B_s, L, H, K),
-                            av_splits[s].view(B_s, L, H, K),
-                            kdv_splits[s].view(B_s, L, H, K),
+                            kv_splits[s].view(B_s, L, H_i, K_i),
+                            vv_splits[s].view(B_s, L, H_i, K_i),
+                            av_splits[s].view(B_s, L, H_i, K_i),
+                            kdv_splits[s].view(B_s, L, H_i, K_i),
                         )
                     )
-                    xo, v0_out, final = carry_layer(
-                        blk, xin, v0in, cur_tss[i][s], cur_sks[i][s], init,
-                        virt_tuple=vt, use_v0_residual=use_v0,
-                    )
+                    if want_tdr:
+                        xo, v0_out, final, tdr_ctx = carry_layer(
+                            blk, xin, v0in, cur_tss[i][s], cur_sks[i][s], init,
+                            virt_tuple=vt, use_v0_residual=use_v0, return_tdr_ctx=True,
+                        )
+                        tdr_ctxs.append(tdr_ctx)
+                    else:
+                        xo, v0_out, final = carry_layer(
+                            blk, xin, v0in, cur_tss[i][s], cur_sks[i][s], init,
+                            virt_tuple=vt, use_v0_residual=use_v0,
+                        )
                     if l == 0 and v0s[i] is not None:
                         v0s[i][s] = v0_out
                     if v0_outs is not None:
@@ -1055,6 +1112,9 @@ def forward_chunk_self_replace(
                     next_h_stream_ans[i] = x.clone() if (ans_only and not pass_grad) else (
                         x if ans_only else x.index_select(0, ans_rows)
                     )
+                if want_tdr:
+                    h_stream_last[i] = x if pass_grad else x.clone()
+                    tdr_ctx_by_stream[i] = tdr_ctxs
 
                 if is_last and carry_table is not None and commit_carry:
                     carry_table.commit(i, l, c_codes, c_tm, c_S, c_cm, c_hns)
@@ -1071,6 +1131,58 @@ def forward_chunk_self_replace(
                     surp_ans = torch.cat([diff4, has_q.float()], dim=-1)
                     del prev_lg, p_q, diff4
             else:
-                logits = instant_head_logits(model, x.unsqueeze(0)).squeeze(0)
+                if use_tdr:
+                    # WB14: Query-Only Writer-Tied Top-Down Re-Read (encoding-specificity read of S_s^{t-1})
+                    h_sup_q = x0_last if tdr_context_free else x
+                    sup_proj_q = writer.encode_sup(h_sup_q)
+                    o_parts = []
+                    for si in wb_streams:
+                        sname = idx_to_sname[si]
+                        tm_i = model.rwkv_modules[si].blocks[0].time_mixer
+                        H_i, K_i = tm_i.H, tm_i.K
+                        q_canon = writer.compute_tdr_query(
+                            sname, h_sup_q, h_stream_last[si], sup_proj_q=sup_proj_q
+                        )
+                        ctx_list = tdr_ctx_by_stream[si]
+                        dt_i = ctx_list[0][0].dtype
+                        q_splits = q_canon.to(dt_i).index_select(0, cur_fg[si]).split(cur_fs[si])
+                        y_outs = []
+                        for s, (k_c, v_c, w_c, a_c, kd_c, sk_c, st0_c, is_doubled) in enumerate(ctx_list):
+                            L = cur_lens[si][s]
+                            q_s = q_splits[s].view(-1, L, H_i, K_i)
+                            B_s = q_s.size(0)
+                            sk_orig = cur_sks[si][s]
+                            q_only = torch.where(sk_orig.unsqueeze(-1).unsqueeze(-1), q_s, torch.zeros_like(q_s))
+                            sk_m = sk_c.unsqueeze(-1).unsqueeze(-1)
+                            k_tdr = torch.where(sk_m, torch.zeros_like(k_c), k_c)
+                            v_tdr = torch.where(sk_m, torch.zeros_like(v_c), v_c)
+                            a_tdr = torch.where(sk_m, torch.zeros_like(a_c), a_c)
+                            kd_tdr = torch.where(sk_m, torch.zeros_like(kd_c), kd_c)
+                            w_tdr = torch.where(sk_m, torch.ones_like(w_c), w_c)
+                            if is_doubled:
+                                r_tdr = torch.stack([q_only, torch.zeros_like(q_only)], dim=2).reshape(
+                                    B_s, 2 * L, H_i, K_i
+                                )
+                                out_tdr, _ = wkv_state(r_tdr, k_tdr, v_tdr, w_tdr, a_tdr, kd_tdr, sk_c, st0_c)
+                                y_s = out_tdr[:, 0::2, :, :].reshape(-1, D)
+                            else:
+                                out_tdr, _ = wkv_state(q_only, k_tdr, v_tdr, w_tdr, a_tdr, kd_tdr, sk_c, st0_c)
+                                y_s = out_tdr.reshape(-1, D)
+                            y_outs.append(y_s)
+                        y_g = torch.cat(y_outs, dim=0).index_select(0, cur_fp[si])
+                        y_canon = torch.zeros_like(x)
+                        if pass_grad:
+                            y_canon = y_canon.index_copy(0, cur_ft[si], y_g)
+                        else:
+                            y_canon.index_copy_(0, cur_ft[si], y_g)
+                        o_parts.append(writer.project_tdr_out(sname, y_canon))
+                        del q_canon, q_splits, y_outs, y_g, y_canon, tdr_ctx_by_stream[si]
+                    o_cat = torch.cat(o_parts, dim=-1)
+                    x_norm = model.prehead_dropout(model.prehead_norm(x))
+                    pre_relu = model.head_p[0](x_norm).float() + writer.tdr_head(o_cat)
+                    logits = model.p_linear(F.relu(pre_relu))
+                    del o_parts, o_cat, h_stream_last
+                else:
+                    logits = instant_head_logits(model, x.unsqueeze(0)).squeeze(0)
 
     return logits, gate_means

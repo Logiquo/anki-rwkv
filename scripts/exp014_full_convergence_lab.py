@@ -49,8 +49,11 @@ import torch.nn.functional as F
 
 torch.multiprocessing.set_sharing_strategy("file_system")
 
+from dataclasses import replace
+
 from expertium import variants
 from rwkv.model.state_carry_chunks import (
+    BilinearTokenShift,
     SimpleCarryTable,
     build_chunk_batch,
     featurize_user_full,
@@ -230,6 +233,64 @@ ARM_CFG = {
         "use_surprise": False,
         "desc": "5L stock w64-c1-d1p1u1 without Self-Replace (165,332 params)",
     },
+    # ---- EXP-017 Wave-1 3-Way Architectural Brainstorm Candidates (WB14, WB15, WB16a, WB17) ----
+    "d1_cdn_shared24_u2k32": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": False,
+        "user_n_heads": 2,
+        "desc": "WB16a: 5L+SR + user:0 re-headed H=2,K=32 (-260 active params, +4KB/user, +0 B card/note)",
+    },
+    "d1_cdn_shared24_r16cn": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": False,
+        "lora16_streams": ("card_id", "note_id"),
+        "desc": "WB15: 5L+SR + card:0/note:0 a/d/g_lora rank 4->16 (+9,216 active params, +0 B state)",
+    },
+    "d1_cdn_shared24_bshift": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": False,
+        "bshift_streams": (0,),
+        "desc": "WB17: 5L+SR + card:0 Bilinear Token-Shift rank-16 (+3,616 active params, +0 B state)",
+    },
+    "d1_cdn_shared24_tdr": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": False,
+        "use_tdr": True,
+        "tdr_context_free": False,
+        "desc": "WB14: 5L+SR + Writer-Tied Query-Only TDR on card/deck/note (+9,792 active params, +0 B state)",
+    },
+    "d1_cdn_shared24_tdr_ctl": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": False,
+        "use_tdr": True,
+        "tdr_context_free": True,
+        "desc": "WB14-ctl: Context-Free Query-Only TDR (q from x0 instead of h_user, +9,792 active params)",
+    },
 }
 
 
@@ -301,6 +362,63 @@ class SharedBottleneckMultiStreamWriterV2(SharedBottleneckMultiStreamWriter):
         return r_eff, k_eff, v_eff, w_eff, a_eff, kd_eff, a_eff.detach().mean()
 
 
+class SharedBottleneckMultiStreamWriterTDR(SharedBottleneckMultiStreamWriter):
+    """WB14: Extends `SharedBottleneckMultiStreamWriter` with Writer-Tied Query-Only Top-Down Re-Read (TDR).
+
+    On Query rows (`skip=True`) after `user:0` finishes, reuses the writer's own bottleneck and key
+    projection `W_k[s]` to build an encoding-specificity probe:
+        q_s = L2Norm_perhead(W_k[s](h_s(h_sup, h_stream))) * tdr_rho[s]
+    Reads existing `S_s^{t-1}` via `y_s = S_s^{t-1} @ q_s`, projects `o_s = tdr_proj[s](tdr_gn[s](y_s))`
+    (64 -> 16), and feeds `tdr_head(cat(o_s))` (48 -> 128, zero-init) into `head_p` pre-ReLU.
+
+    - Exact active params added: 3 * (64 + 128 + 1024) + 48 * 128 = +9,792.
+    - `tdr_rho[s]` is 1D `(C,)` so `build_optimizer` routes it cleanly to AdamW (not Muon!).
+    - Zero-init `tdr_head` guarantees bit-for-bit identity with baseline at step 0.
+    """
+
+    def __init__(
+        self,
+        streams: tuple[str, ...],
+        d_model: int = 64,
+        n_heads: int = 4,
+        head_dim: int = 16,
+        bottleneck: int = 24,
+        tdr_out_dim: int = 16,
+        head_p_dim: int = 128,
+    ):
+        super().__init__(streams, d_model=d_model, n_heads=n_heads, head_dim=head_dim, bottleneck=bottleneck)
+        C = n_heads * head_dim
+        self.tdr_out_dim = int(tdr_out_dim)
+        self.tdr_rho = nn.ParameterDict()
+        self.tdr_gn = nn.ModuleDict()
+        self.tdr_proj = nn.ModuleDict()
+        for s in self.streams:
+            self.tdr_rho[s] = nn.Parameter(torch.ones(C))
+            self.tdr_gn[s] = nn.GroupNorm(n_heads, C, eps=64e-5)
+            self.tdr_proj[s] = nn.Linear(C, tdr_out_dim, bias=False)
+        self.tdr_head = nn.Linear(len(self.streams) * tdr_out_dim, head_p_dim, bias=False)
+        nn.init.zeros_(self.tdr_head.weight)
+
+    def compute_tdr_query(
+        self,
+        stream_name: str,
+        h_sup_q: torch.Tensor,
+        h_stream_q: torch.Tensor,
+        sup_proj_q: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        h_s = h_sup_q.float()
+        if sup_proj_q is None:
+            sup_proj_q = self.encode_sup(h_s)
+        h_d = h_s - h_stream_q.float()
+        h = F.silu(sup_proj_q + self.fc_delta(self.norm_delta(h_d)) + self.stream_bias[stream_name])
+        hd = self.heads[stream_name]
+        q_raw = F.normalize(hd["W_k"](h).view(-1, self.H, self.K), dim=-1, p=2.0)
+        return q_raw * self.tdr_rho[stream_name].view(1, self.H, self.K)
+
+    def project_tdr_out(self, stream_name: str, y_canon: torch.Tensor) -> torch.Tensor:
+        return self.tdr_proj[stream_name](self.tdr_gn[stream_name](y_canon.float()))
+
+
 def git_info():
     try:
         sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, text=True).strip()
@@ -323,14 +441,45 @@ def _install_cross_stream_v0_loras(model: nn.Module, d_lora: int = 2, init_bias:
         tm.v_lora_simple = lora
 
 
+def _resolve_arm_variant(cfg: dict):
+    """Build a `VariantConfig` applying optional `WB16a` (`user_n_heads`) and `WB15` (`lora16_streams`)."""
+    vcfg = variants.variant(cfg["arch"])
+    user_h = cfg.get("user_n_heads")
+    lora16 = set(cfg.get("lora16_streams", ()))
+    if user_h is None and not lora16:
+        return vcfg
+    new_mods = []
+    for sname, scfg in vcfg.base.modules:
+        updated = scfg
+        if user_h is not None and sname == "user_id":
+            updated = replace(updated, n_heads=int(user_h))
+        if sname in lora16:
+            updated = replace(updated, decay_lora=16, a_lora=16, gate_lora=16)
+        new_mods.append((sname, updated))
+    return replace(vcfg, base=replace(vcfg.base, modules=new_mods))
+
+
+def _install_bilinear_shifts(model: nn.Module, stream_indices: tuple[int, ...], rank: int = 16, init_lam: float = 0.1):
+    """Attach `WB17` `BilinearTokenShift` to the specified stream layers' `time_mixer.bshift`."""
+    D = model.d_model
+    for si in stream_indices:
+        tm = model.rwkv_modules[si].blocks[0].time_mixer
+        tm.bshift = BilinearTokenShift(d_model=D, rank=rank, init_lam=init_lam)
+
+
 def build_arm_models(arm: str, device: torch.device, seed: int):
     cfg = ARM_CFG[arm]
+    vcfg = _resolve_arm_variant(cfg)
     torch.manual_seed(seed)
-    master = variants.build(cfg["arch"]).float()
-    model = variants.build(cfg["arch"])
+    master = variants.build(vcfg).float()
+    model = variants.build(vcfg)
     if cfg.get("cross_stream_v0", False):
         _install_cross_stream_v0_loras(master, d_lora=2, init_bias=-1.0)
         _install_cross_stream_v0_loras(model, d_lora=2, init_bias=-1.0)
+    bshift_streams = cfg.get("bshift_streams", ())
+    if bshift_streams:
+        _install_bilinear_shifts(master, bshift_streams, rank=16, init_lam=0.1)
+        _install_bilinear_shifts(model, bshift_streams, rank=16, init_lam=0.1)
     master = master.to(device)
     model = model.to(device).selective_cast(torch.bfloat16)
     model.copy_downcast_(master, dtype=torch.bfloat16)
@@ -338,7 +487,11 @@ def build_arm_models(arm: str, device: torch.device, seed: int):
     model.curve_loss_weight = 0.0
     writer = None
     if cfg["writer"] is not None:
-        if cfg["a_scale"] == 1.0 and not cfg["use_surprise"]:
+        if cfg.get("use_tdr", False):
+            writer = SharedBottleneckMultiStreamWriterTDR(
+                cfg["writer"], bottleneck=cfg["bottleneck"], tdr_out_dim=16, head_p_dim=master.p_head_dim
+            ).float().to(device)
+        elif cfg["a_scale"] == 1.0 and not cfg["use_surprise"]:
             writer = SharedBottleneckMultiStreamWriter(
                 cfg["writer"], bottleneck=cfg["bottleneck"]
             ).float().to(device)
@@ -570,6 +723,8 @@ def evaluate_eval_732(
     wb_streams = cfg["wb_streams"]
     cross_v0 = bool(cfg.get("cross_stream_v0", False))
     use_surp = bool(cfg.get("use_surprise", False))
+    use_tdr = bool(cfg.get("use_tdr", False))
+    tdr_cf = bool(cfg.get("tdr_context_free", False))
     H = model.rwkv_modules[0].blocks[0].time_mixer.H
     K = model.rwkv_modules[0].blocks[0].time_mixer.K
 
@@ -615,6 +770,8 @@ def evaluate_eval_732(
                         use_answer_only_nonfinal=True,
                         cross_stream_v0=cross_v0,
                         use_surprise=use_surp,
+                        use_tdr=use_tdr,
+                        tdr_context_free=tdr_cf,
                     )
                     for k_g, v_g in gm.items():
                         gate_acc.setdefault(k_g, []).append(v_g)
@@ -801,7 +958,23 @@ def main():
     assert len(list(master.parameters())) == len(list(model.parameters())), "Master/model param mismatch!"
     n_bb = sum(p.numel() for p in master.parameters())
     n_wr = sum(p.numel() for p in writer.parameters()) if writer is not None else 0
-    print(f"Params: backbone={n_bb:,} + writer={n_wr:,} = TOTAL {n_bb + n_wr:,}", flush=True)
+    n_dead_curve = (
+        sum(p.numel() for p in master.head_ahead_logits.parameters())
+        + sum(p.numel() for p in master.ahead_linear.parameters())
+        + sum(p.numel() for p in master.head_w.parameters())
+        + sum(p.numel() for p in master.w_linear.parameters())
+        + sum(
+            getattr(master, attr).numel()
+            for attr in ("gru_w_weight", "gru_w_bias", "gru_s_weight", "gru_s_bias", "gru_d_weight", "gru_d_bias")
+            if hasattr(master, attr)
+        )
+    )
+    n_active = n_bb - n_dead_curve + n_wr
+    print(
+        f"Params: backbone={n_bb:,} + writer={n_wr:,} = TOTAL {n_bb + n_wr:,} "
+        f"(ACTIVE Instant-Only={n_active:,}, dead_curve={n_dead_curve:,})",
+        flush=True,
+    )
 
     opt = build_optimizer(master, writer, peak_lr=args.peak_lr, muon_peak_lr=args.muon_peak_lr)
     all_clip_params = list(master.parameters()) + (list(writer.parameters()) if writer is not None else [])
@@ -861,6 +1034,8 @@ def main():
     wb_streams = cfg["wb_streams"]
     cross_v0 = bool(cfg.get("cross_stream_v0", False))
     use_surp = bool(cfg.get("use_surprise", False))
+    use_tdr = bool(cfg.get("use_tdr", False))
+    tdr_cf = bool(cfg.get("tdr_context_free", False))
     H = model.rwkv_modules[0].blocks[0].time_mixer.H
     K = model.rwkv_modules[0].blocks[0].time_mixer.K
     ctx = mp.get_context("spawn")
@@ -873,7 +1048,7 @@ def main():
         print(
             f"\n--- EPOCH {ep}/{args.epochs} ({'COOL-DOWN' if in_cd else 'WS'}) | "
             f"arm={args.arm} | jobs={len(jobs):,} | unroll={cur_unroll} | K={args.picard_k} | "
-            f"v0={cross_v0} a_scale={cfg['a_scale']} surp={use_surp} wb08={not use_surp} ---",
+            f"v0={cross_v0} a_scale={cfg['a_scale']} surp={use_surp} tdr={use_tdr}(cf={tdr_cf}) wb08={not use_surp} ---",
             flush=True,
         )
 
@@ -920,6 +1095,8 @@ def main():
                                 use_answer_only_nonfinal=True,
                                 cross_stream_v0=cross_v0,
                                 use_surprise=use_surp,
+                                use_tdr=use_tdr,
+                                tdr_context_free=tdr_cf,
                             )
                             for kg, vg in gm.items():
                                 ep_gates.setdefault(kg, []).append(vg)
@@ -992,6 +1169,8 @@ def main():
                                 use_answer_only_nonfinal=True,
                                 cross_stream_v0=cross_v0,
                                 use_surprise=use_surp,
+                                use_tdr=use_tdr,
+                                tdr_context_free=tdr_cf,
                             )
                             for kg, vg in gm.items():
                                 ep_gates.setdefault(kg, []).append(vg)
