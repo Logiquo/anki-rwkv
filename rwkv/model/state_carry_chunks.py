@@ -676,7 +676,7 @@ class CardFastToSlowConsolidation(nn.Module):
     extra Picard coupling, and exact 0.000e+00 zero-init identity at step 0.
     """
 
-    def __init__(self, d_model: int = 64, head_dim: int = 16, bottleneck: int = 16):
+    def __init__(self, d_model: int = 64, head_dim: int = 16, bottleneck: int = 16, gate_init_bias: float = -3.0):
         super().__init__()
         self.half_c = 2 * head_dim
         self.head_dim = head_dim
@@ -684,7 +684,7 @@ class CardFastToSlowConsolidation(nn.Module):
         self.fc = nn.Linear(self.half_c + d_model, bottleneck)
         self.W_gate = nn.Linear(bottleneck, 2)
         nn.init.zeros_(self.W_gate.weight)
-        nn.init.constant_(self.W_gate.bias, -3.0)
+        nn.init.constant_(self.W_gate.bias, float(gate_init_bias))
         self.W_v = nn.Linear(bottleneck, self.half_c, bias=False)
         self.W_a = nn.Linear(bottleneck, self.half_c, bias=False)
         nn.init.zeros_(self.W_v.weight)

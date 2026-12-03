@@ -54,6 +54,7 @@ from dataclasses import replace
 from expertium import variants
 from rwkv.model.state_carry_chunks import (
     BilinearTokenShift,
+    CardFastToSlowConsolidation,
     SimpleCarryTable,
     build_chunk_batch,
     featurize_user_full,
@@ -291,6 +292,43 @@ ARM_CFG = {
         "tdr_context_free": True,
         "desc": "WB14-ctl: Context-Free Query-Only TDR (q from x0 instead of h_user, +9,792 active params)",
     },
+    # ---- EXP-019 Wave-2 Survivors & Stacking Screen (WB15-cnu, WB21-B2, WB15+WB21-B2) ----
+    "d1_cdn_shared24_r16cnu": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": False,
+        "lora16_streams": ("card_id", "note_id", "user_id"),
+        "desc": "WB15-cnu: 5L+SR + card/note/user a/d/g_lora rank 4->16 (+13,824 active -> 183,805, +0 B state)",
+    },
+    "d1_cdn_shared24_b2": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": False,
+        "f2s_streams": (0,),
+        "f2s_gate_bias": -1.0,
+        "desc": "WB21-B2: 5L+SR + card:0 One-Way Fast(H2,H3)->Slow(H0,H1) Consolidation (+2,674 active -> 172,655, +0 B state)",
+    },
+    "d1_cdn_shared24_r16cn_b2": {
+        "arch": "w64-c1-d1p1u1",
+        "writer": ("card", "deck", "note"),
+        "bottleneck": 24,
+        "wb_streams": (0, 1, 2),
+        "cross_stream_v0": False,
+        "a_scale": 1.0,
+        "use_surprise": False,
+        "lora16_streams": ("card_id", "note_id"),
+        "f2s_streams": (0,),
+        "f2s_gate_bias": -1.0,
+        "desc": "WB15+WB21-B2: 5L+SR + card/note rank-16 LoRA + card:0 Fast->Slow (+11,890 active -> 181,871, +0 B state)",
+    },
 }
 
 
@@ -467,6 +505,16 @@ def _install_bilinear_shifts(model: nn.Module, stream_indices: tuple[int, ...], 
         tm.bshift = BilinearTokenShift(d_model=D, rank=rank, init_lam=init_lam)
 
 
+def _install_f2s_bridges(model: nn.Module, stream_indices: tuple[int, ...], bottleneck: int = 16, gate_init_bias: float = -1.0):
+    """Attach `WB21-B2` `CardFastToSlowConsolidation` to the specified stream layers' `time_mixer.f2s_bridge`."""
+    D = model.d_model
+    for si in stream_indices:
+        tm = model.rwkv_modules[si].blocks[0].time_mixer
+        tm.f2s_bridge = CardFastToSlowConsolidation(
+            d_model=D, head_dim=tm.K, bottleneck=bottleneck, gate_init_bias=gate_init_bias
+        )
+
+
 def build_arm_models(arm: str, device: torch.device, seed: int):
     cfg = ARM_CFG[arm]
     vcfg = _resolve_arm_variant(cfg)
@@ -480,6 +528,11 @@ def build_arm_models(arm: str, device: torch.device, seed: int):
     if bshift_streams:
         _install_bilinear_shifts(master, bshift_streams, rank=16, init_lam=0.1)
         _install_bilinear_shifts(model, bshift_streams, rank=16, init_lam=0.1)
+    f2s_streams = cfg.get("f2s_streams", ())
+    if f2s_streams:
+        gb = float(cfg.get("f2s_gate_bias", -1.0))
+        _install_f2s_bridges(master, f2s_streams, bottleneck=16, gate_init_bias=gb)
+        _install_f2s_bridges(model, f2s_streams, bottleneck=16, gate_init_bias=gb)
     master = master.to(device)
     model = model.to(device).selective_cast(torch.bfloat16)
     model.copy_downcast_(master, dtype=torch.bfloat16)
