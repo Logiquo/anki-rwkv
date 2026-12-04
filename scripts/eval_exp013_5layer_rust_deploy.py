@@ -693,6 +693,7 @@ def main():
     ap.add_argument("--ctl6-ckpt", default=f"{OUT_DIR_DEFAULT}/d2_ctl_scratch_s2025.pth")
     ap.add_argument("--ctl5-ckpt", default=f"{OUT_DIR_DEFAULT}/d1_ctl_scratch_s2025.pth")
     ap.add_argument("--champ5-ckpt", default=f"{OUT_DIR_DEFAULT}/d1_cdn_shared24_scratch_s2025.pth")
+    ap.add_argument("--champ5-arm", default="d1_cdn_shared24")
     ap.add_argument("--picard-k", type=int, default=6)
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--self-check-only", action="store_true")
@@ -715,7 +716,7 @@ def main():
     ctl6_f32.load_state_dict(sd6["master"] if isinstance(sd6, dict) and "master" in sd6 else sd6)
     ctl6_f32 = ctl6_f32.float().eval()
 
-    ch5_f32, _, ex5_f32 = build_5l_arm("d1_cdn_shared24", "scratch", DEFAULT_CKPT, device)
+    ch5_f32, _, ex5_f32 = build_5l_arm(args.champ5_arm, "scratch", DEFAULT_CKPT, device)
     sd5 = torch.load(args.champ5_ckpt, map_location="cpu", weights_only=False)
     ch5_f32.load_state_dict(sd5["master"])
     ex5_f32.load_state_dict(sd5["extra_mod"] if "extra_mod" in sd5 else sd5["writer"])
@@ -751,11 +752,11 @@ def main():
 
     models = {
         "ctl6_f32_fp32": ("d2_ctl", ctl6_f32, None),
-        "champ5_f32_fp32": ("d1_cdn_shared24", ch5_f32, ex5_f32),
+        "champ5_f32_fp32": (args.champ5_arm, ch5_f32, ex5_f32),
         "ctl6_f32_s8": ("d2_ctl", ctl6_f32, None),
-        "champ5_f32_s8": ("d1_cdn_shared24", ch5_f32, ex5_f32),
+        "champ5_f32_s8": (args.champ5_arm, ch5_f32, ex5_f32),
         "ctl6_w8_s8": ("d2_ctl", ctl6_w8, None),
-        "champ5_w8_s8": ("d1_cdn_shared24", ch5_w8, ex5_w8),
+        "champ5_w8_s8": (args.champ5_arm, ch5_w8, ex5_w8),
     }
     cfg_flags = {
         "ctl6_f32_fp32": (False, False),

@@ -56,6 +56,8 @@ from torch.utils.checkpoint import checkpoint
 
 torch.multiprocessing.set_sharing_strategy("file_system")
 
+from dataclasses import replace
+
 from expertium import variants
 from rwkv.data_processing import create_sample, get_rwkv_data
 from rwkv.model.cross_card_writeback import (
@@ -90,6 +92,7 @@ ARM_SPECS = {
     "d2_ctl":                    {"arch": "w64-c1-d2p1u1", "streams": (),                         "kind": "none",   "B": 0,   "layer_steps": None,            "h_sup_step": 4},
     "d1_cd_shared36":            {"arch": "w64-c1-d1p1u1", "streams": ("card", "deck"),           "kind": "shared", "B": 36,  "layer_steps": None,            "h_sup_step": 4},
     "d1_cdn_shared24":           {"arch": "w64-c1-d1p1u1", "streams": ("card", "deck", "note"),   "kind": "shared", "B": 24,  "layer_steps": None,            "h_sup_step": 4},
+    "d1_cdn_shared24_r16cn":     {"arch": "w64-c1-d1p1u1", "streams": ("card", "deck", "note"),   "kind": "shared", "B": 24,  "layer_steps": None,            "h_sup_step": 4, "lora16_streams": ("card_id", "note_id")},
     "d1_cdn_full128":            {"arch": "w64-c1-d1p1u1", "streams": ("card", "deck", "note"),   "kind": "full",   "B": 128, "layer_steps": None,            "h_sup_step": 4},
     "d2_cn_shared32":            {"arch": "w64-c1-d2p1u1", "streams": ("card", "note"),           "kind": "shared", "B": 32,  "layer_steps": None,            "h_sup_step": 4},
     "d2_cdn_shared24":           {"arch": "w64-c1-d2p1u1", "streams": ("card", "deck", "note"),   "kind": "shared", "B": 24,  "layer_steps": None,            "h_sup_step": 4},
@@ -243,8 +246,16 @@ def build_fade_d1_block(ckpt_path: Path, device: torch.device):
 
 def build_5l_arm(arm_name: str, init_mode: str, ckpt_path: Path, device: torch.device, seed: int = 2025):
     spec = ARM_SPECS[arm_name]
+    vcfg = variants.variant(spec["arch"])
+    lora16 = set(spec.get("lora16_streams", ()))
+    if lora16:
+        new_mods = [
+            (sn, replace(sc, decay_lora=16, a_lora=16, gate_lora=16) if sn in lora16 else sc)
+            for sn, sc in vcfg.base.modules
+        ]
+        vcfg = replace(vcfg, base=replace(vcfg.base, modules=new_mods))
     torch.manual_seed(seed)
-    master = variants.build(spec["arch"]).float()
+    master = variants.build(vcfg).float()
     if init_mode in ("warm", "fade"):
         raw_sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         if spec["arch"] == "w64-c1-d2p1u1":
@@ -264,7 +275,7 @@ def build_5l_arm(arm_name: str, init_mode: str, ckpt_path: Path, device: torch.d
         raise ValueError(f"Unknown init_mode: {init_mode}")
 
     master = master.to(device)
-    model = variants.build(spec["arch"]).to(device).selective_cast(torch.bfloat16)
+    model = variants.build(vcfg).to(device).selective_cast(torch.bfloat16)
     if spec.get("layer_steps") is not None:
         master.layer_steps = list(spec["layer_steps"])
         model.layer_steps = list(spec["layer_steps"])
